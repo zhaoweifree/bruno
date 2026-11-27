@@ -35,10 +35,10 @@ command -v "$PYTHON" >/dev/null || PYTHON=python
 # --legacy-peer-deps：上游 CI 同样这么装，避免 npm 自动补装 peer 依赖导致解析失败。
 NPM_FLAGS=(--registry="$REGISTRY" --replace-registry-host=always --min-release-age=0 --legacy-peer-deps --ignore-scripts --no-audit --no-fund)
 
-echo "==> [1/7] 安装依赖"
+echo "==> [1/8] 安装依赖"
 npm ci "${NPM_FLAGS[@]}"
 
-echo "==> [2/7] 升级 @lydell/node-pty 到 ${PTY_VERSION}（glibc 2.28 基线）"
+echo "==> [2/8] 升级 @lydell/node-pty 到 ${PTY_VERSION}（glibc 2.28 基线）"
 npm install "@lydell/node-pty@${PTY_VERSION}" --workspace=packages/bruno-electron "${NPM_FLAGS[@]}"
 
 # 交叉构建时 npm 只装宿主平台的可选依赖，需手动补齐 linux-arm64 子包。
@@ -52,30 +52,35 @@ if [ "$(uname -s)/$(uname -m)" != "Linux/aarch64" ]; then
   rm -rf "$TMPD"
 fi
 
-echo "==> [3/7] 生成前端所需的 script-api 清单"
+# 库包必须按依赖顺序先构建。不能用 `npm run build --workspaces`：它按包名字母序
+# 执行，@usebruno/app 排在最前，会在 @usebruno/common 产出 dist 之前编译前端，
+# 报错形如 "export 'validateName' was not found in 'utils/common/regex'"。
+echo "==> [3/8] 构建依赖库（按依赖顺序）"
+for s in build:graphql-docs build:bruno-query build:bruno-common \
+         build:bruno-converters build:bruno-requests build:schema-types \
+         build:bruno-filestore build:bruno-io build:bruno-sqlite; do
+  npm run "$s" --if-present
+done
+npm run sandbox:bundle-libraries --workspace=packages/bruno-js --if-present
+
+echo "==> [4/8] 生成前端所需的 script-api 清单"
+# 必须在库构建之后：清单从 @usebruno/lang 等已构建产物里提取。
 npm run generate:script-api-manifest
 
-echo "==> [4/7] 构建 workspace 包与前端"
-npm run build --workspaces --if-present
-
-# bruno-app 的 build 脚本本身也在 workspaces 里，但上游偶尔调整脚本命名，
-# 这里做一次兜底，避免带着空 dist 继续往下走。
-if [ ! -f packages/bruno-app/dist/index.html ]; then
-  echo "    -> 未产出前端 dist，单独执行 build:web"
-  npm run build:web
-fi
+echo "==> [5/8] 构建前端"
+npm run build:web
 [ -f packages/bruno-app/dist/index.html ] || { echo "!! 前端构建失败，缺少 packages/bruno-app/dist/index.html"; exit 1; }
 
-echo "==> [5/7] 准备 Electron web 资源"
+echo "==> [6/8] 准备 Electron web 资源"
 node scripts/prepare-web.js
 
-echo "==> [6/7] 打包 arm64 安装目录"
+echo "==> [7/8] 打包 arm64 安装目录"
 export ELECTRON_MIRROR="${ELECTRON_MIRROR:-https://npmmirror.com/mirrors/electron/}"
 rm -rf "$APP_DIR"
 (cd packages/bruno-electron && npx electron-builder --linux dir --arm64 \
   --config electron-builder-config.js -c.npmRebuild=false)
 
-echo "==> [7/7] glibc 基线自检 + 组装 deb"
+echo "==> [8/8] glibc 基线自检 + 组装 deb"
 "$PYTHON" scripts/check-glibc-baseline.py "$APP_DIR" --max "$GLIBC_CEILING" \
   || { echo "!! 产物超出 glibc ${GLIBC_CEILING}，已中止"; exit 1; }
 
