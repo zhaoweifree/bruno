@@ -1,0 +1,206 @@
+name: UOS 1070 arm64 deb
+
+# 目标：上游 usebruno/bruno 有更新时，自动产出一个可在
+# UOS 1070 (aarch64, glibc 2.28) 上安装运行的 deb，
+# 并作为 Release 资产提供下载。
+#
+# 设计要点（改动前请先读）：
+#  1. 定时任务只在默认分支上运行，所以本文件必须待在 main 上，
+#     这意味着 main 会领先上游？——不会：同步是由 sync job 自己
+#     把 upstream/main 合并进来的，不依赖网页上的 "Sync fork" 按钮。
+#     一旦 main 有了本仓库自己的提交，"Sync fork" 只会提示 diverged，
+#     请不要用它，等这里的定时任务合并即可。
+#  2. 本仓库对上游文件只做「新增」，不做修改（node-pty 的版本钉在
+#     scripts/build-uos-deb.sh 里，构建时才装），否则每次上游更新都会
+#     在 package.json / package-lock.json 上冲突。
+#  3. 用 GITHUB_TOKEN 推的提交不会再触发 workflow，所以合并和构建必须
+#     放在同一次运行里，不能拆成两个 workflow。
+
+on:
+  schedule:
+    # 每天 18:00 UTC（北京时间 02:00）检查上游是否有新提交
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_sync:
+        description: '跳过合并上游，直接用当前 main 构建'
+        type: boolean
+        default: false
+      force_rebuild:
+        description: '即使该版本的 Release 已存在也重新构建'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-uos-deb.yml'
+      - 'scripts/build-uos-deb.sh'
+      - 'scripts/make-deb.py'
+      - 'scripts/check-glibc-baseline.py'
+      - 'scripts/prepare-web.js'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: uos-deb
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: usebruno/bruno
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    name: 合并上游
+    if: github.event_name != 'workflow_dispatch' || inputs.skip_sync == false
+    runs-on: ubuntu-24.04
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Merge upstream ${{ env.UPSTREAM_BRANCH }}
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name  "uos-deb-bot"
+          git config user.email "uos-deb-bot@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null \
+            || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
+            echo "上游没有新提交"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "上游有新提交，合并中"
+          git log --oneline "HEAD..upstream/${UPSTREAM_BRANCH}" | head -20
+
+          # 冲突就让本 job 失败：宁可报错等人处理，也不要build出一个
+          # 半合并状态的包。
+          git merge --no-edit "upstream/${UPSTREAM_BRANCH}"
+          git push origin "HEAD:${{ github.event.repository.default_branch }}"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: 构建 deb
+    needs: [sync]
+    if: always() && (needs.sync.result == 'success' || needs.sync.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: 读取版本号
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="$(node -p "require('./packages/bruno-electron/package.json').version")"
+          echo "上游版本: $ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: 判断该版本是否已发布
+        id: gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_rebuild || false }}
+        run: |
+          set -euo pipefail
+          tag="uos-v${{ steps.ver.outputs.version }}"
+          if [ "$FORCE" = "true" ]; then
+            echo "强制重建：$tag"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag 已存在，跳过构建"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$tag 尚未发布，开始构建"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 构建（含 glibc 2.28 闸门）
+        if: steps.gate.outputs.skip != 'true'
+        shell: bash
+        env:
+          REGISTRY: https://registry.npmjs.org
+        run: |
+          set -euo pipefail
+          bash scripts/build-uos-deb.sh
+
+      - name: 记录校验信息
+        if: steps.gate.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb="$(ls dist/*.deb | head -1)"
+          {
+            echo "### UOS 1070 arm64 deb"
+            echo
+            echo "- 文件: \`$(basename "$deb")\`"
+            echo "- 大小: $(du -h "$deb" | cut -f1)"
+            echo "- SHA256: \`$(sha256sum "$deb" | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传构建产物
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bruno-${{ steps.ver.outputs.version }}-arm64-uos1070
+          path: dist/*.deb
+          retention-days: 14
+          # deb 内部已是 xz 压缩，再压一遍纯属浪费时间
+          compression-level: 0
+
+      - name: 发布 Release
+        if: steps.gate.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="uos-v${VERSION}"
+          deb="$(ls dist/*.deb | head -1)"
+          sha="$(sha256sum "$deb" | cut -d' ' -f1)"
+          name="$(basename "$deb")"
+
+          # 用 printf 而不是 heredoc：反引号在未加引号的 heredoc 里会触发命令替换
+          {
+            printf '面向 UOS 1070（aarch64，glibc 2.28）构建的 Bruno %s deb 安装包。\n\n' "$VERSION"
+            printf '**安装**\n\n```bash\nsudo dpkg -i %s\n# 若提示依赖缺失\nsudo apt --fix-broken install\n```\n\n' "$name"
+            printf '**SHA256** `%s`\n\n' "$sha"
+            printf '包内所有 ELF 的最高 GLIBC 引用为 2.28（Electron 本体仅需 2.25，'
+            printf '@lydell/node-pty 已换成 glibc 2.28 基线的版本）。构建流程内置该基线检查，超出即中止。\n'
+          } > RELEASE_NOTES.md
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$deb" --clobber
+          else
+            gh release create "$tag" "$deb" \
+              --title "UOS 1070 arm64 build ${VERSION}" \
+              --prerelease \
+              --notes-file RELEASE_NOTES.md
+          fi

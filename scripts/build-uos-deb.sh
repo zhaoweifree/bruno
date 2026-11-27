@@ -13,20 +13,27 @@
 #  4. 项目 .npmrc 里的 min-release-age=3 会让依赖解析失败（会拒绝 3 天内
 #     新发布的包），构建时必须显式放开。
 #
+# 可用环境变量覆盖：
+#  REGISTRY      npm 源，默认官方源（CI 用）；国内本地构建可设为
+#                https://registry.npmmirror.com
+#  PTY_VERSION   @lydell/node-pty 版本，默认 1.2.0-beta.18（glibc 2.28 基线）
+#  OUT           deb 输出路径，默认 dist/bruno_<version>_arm64_uos1070.deb
+#
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-REGISTRY="${REGISTRY:-https://registry.npmmirror.com}"
-PTY_VERSION="1.2.0-beta.18"
+REGISTRY="${REGISTRY:-https://registry.npmjs.org}"
+PTY_VERSION="${PTY_VERSION:-1.2.0-beta.18}"
 VERSION="$(node -p "require('./packages/bruno-electron/package.json').version")"
-GLIBC_CEILING="2.28"
+GLIBC_CEILING="${GLIBC_CEILING:-2.28}"
 APP_DIR="packages/bruno-electron/out/linux-arm64-unpacked"
-OUT="dist/bruno_${VERSION}_arm64_uos1070.deb"
+OUT="${OUT:-dist/bruno_${VERSION}_arm64_uos1070.deb}"
 
 PYTHON="${PYTHON:-python3}"
 command -v "$PYTHON" >/dev/null || PYTHON=python
 
-NPM_FLAGS=(--registry="$REGISTRY" --replace-registry-host=always --min-release-age=0 --ignore-scripts --no-audit --no-fund)
+# --legacy-peer-deps：上游 CI 同样这么装，避免 npm 自动补装 peer 依赖导致解析失败。
+NPM_FLAGS=(--registry="$REGISTRY" --replace-registry-host=always --min-release-age=0 --legacy-peer-deps --ignore-scripts --no-audit --no-fund)
 
 echo "==> [1/7] 安装依赖"
 npm ci "${NPM_FLAGS[@]}"
@@ -50,6 +57,14 @@ npm run generate:script-api-manifest
 
 echo "==> [4/7] 构建 workspace 包与前端"
 npm run build --workspaces --if-present
+
+# bruno-app 的 build 脚本本身也在 workspaces 里，但上游偶尔调整脚本命名，
+# 这里做一次兜底，避免带着空 dist 继续往下走。
+if [ ! -f packages/bruno-app/dist/index.html ]; then
+  echo "    -> 未产出前端 dist，单独执行 build:web"
+  npm run build:web
+fi
+[ -f packages/bruno-app/dist/index.html ] || { echo "!! 前端构建失败，缺少 packages/bruno-app/dist/index.html"; exit 1; }
 
 echo "==> [5/7] 准备 Electron web 资源"
 node scripts/prepare-web.js

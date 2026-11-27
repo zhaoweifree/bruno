@@ -89,3 +89,6 @@ packages/bruno-converters/dist
 /node_modules.incomplete/
 __pycache__/
 *.pyc
+
+# local agent notes
+/.workbuddy/
