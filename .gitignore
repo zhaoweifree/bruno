@@ -80,3 +80,12 @@ packages/bruno-filestore/dist
 packages/bruno-requests/dist
 packages/bruno-schema-types/dist
 packages/bruno-converters/dist
+
+# UOS/arm64 packaging artifacts
+/dist/
+/.uospkg/
+/.npm-cache/
+/.npm-cache2/
+/node_modules.incomplete/
+__pycache__/
+*.pyc

@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Assemble a Debian package from an electron-builder "dir" output.
+
+We do not use electron-builder's deb target because it shells out to fpm, which
+is a Linux ELF binary and cannot run on the Windows/macOS build host. The
+unpacked directory produced by `--linux dir` is fully cross-platform, so the
+deb container is assembled here with the standard library only.
+
+Layout produced:
+  /opt/Bruno/...                    application payload
+  /usr/bin/bruno -> /opt/Bruno/bruno
+  /usr/share/applications/bruno.desktop
+  /usr/share/icons/hicolor/<size>/apps/bruno.png
+
+Usage:
+  python scripts/make-deb.py --app-dir out/linux-arm64-unpacked \
+      --version 2.0.0 --arch arm64 --output dist/bruno_2.0.0_arm64.deb
+"""
+
+import argparse
+import hashlib
+import io
+import os
+import shutil
+import stat
+import tarfile
+import time
+
+INSTALL_DIR = "opt/Bruno"
+BIN_NAME = "bruno"
+
+DESKTOP_ENTRY = """[Desktop Entry]
+Name=Bruno
+GenericName=API Client
+Comment=Opensource API Client for Exploring and Testing APIs
+Exec=/usr/bin/{bin} %U
+Terminal=false
+Type=Application
+Icon={bin}
+StartupWMClass=Bruno
+Categories=Development;
+MimeType=x-scheme-handler/bruno;
+Keywords=api;http;rest;graphql;postman;insomnia;
+"""
+
+POSTINST = """#!/bin/sh
+set -e
+# Chromium's SUID sandbox binary must be root-owned and mode 4755. Some archive
+# tools drop the setuid bit, so reapply it on every install.
+if [ -f /opt/Bruno/chrome-sandbox ]; then
+  chown root:root /opt/Bruno/chrome-sandbox || true
+  chmod 4755 /opt/Bruno/chrome-sandbox || true
+fi
+# Refresh desktop database / icon cache when the helpers are present.
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+exit 0
+"""
+
+POSTRM = """#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+exit 0
+"""
+
+
+def control_file(args, installed_kb):
+    depends = ", ".join(args.depends)
+    return f"""Package: {args.package}
+Version: {args.version}
+Section: devel
+Priority: optional
+Architecture: {args.arch}
+Maintainer: {args.maintainer}
+Installed-Size: {installed_kb}
+Depends: {depends}
+Homepage: https://www.usebruno.com
+Description: Opensource API Client for Exploring and Testing APIs
+ Bruno is a fast, Git-friendly API client. It stores collections as plain
+ files on disk so they can be versioned, reviewed and shared like source code,
+ and supports REST, GraphQL, gRPC, WebSocket and SSE requests.
+"""
+
+
+def build_data_tar(app_dir, icon_dir, workdir):
+    """Create data.tar.xz and return (path, list of (md5, relpath))."""
+    staging = os.path.join(workdir, "data")
+    payload = os.path.join(staging, INSTALL_DIR)
+    if not os.path.isdir(payload):
+        if os.path.isdir(staging):
+            shutil.rmtree(staging)
+        os.makedirs(staging)
+        shutil.copytree(app_dir, payload, symlinks=True)
+
+    # The /usr/bin symlink is written straight into the tarball: creating it on
+    # disk needs SeCreateSymbolicLinkPrivilege on Windows.
+    bin_dir = os.path.join(staging, "usr/bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    link_stub = os.path.join(bin_dir, BIN_NAME)
+    if os.path.exists(link_stub) or os.path.islink(link_stub):
+        os.remove(link_stub)
+
+    apps_dir = os.path.join(staging, "usr/share/applications")
+    os.makedirs(apps_dir, exist_ok=True)
+    with open(os.path.join(apps_dir, f"{BIN_NAME}.desktop"), "w", encoding="utf-8") as fh:
+        fh.write(DESKTOP_ENTRY.format(bin=BIN_NAME))
+    os.chmod(os.path.join(apps_dir, f"{BIN_NAME}.desktop"), 0o644)
+
+    if icon_dir and os.path.isdir(icon_dir):
+        for entry in sorted(os.listdir(icon_dir)):
+            src_path = os.path.join(icon_dir, entry)
+            if os.path.isdir(src_path):
+                size = entry
+                src = os.path.join(src_path, "apps", f"{BIN_NAME}.png")
+                if not os.path.isfile(src):
+                    src = os.path.join(src_path, f"{BIN_NAME}.png")
+            elif entry.lower().endswith(".png") and "x" in entry:
+                size = entry[:-4]
+                src = src_path
+            else:
+                continue
+            if os.path.isfile(src):
+                dst_dir = os.path.join(staging, f"usr/share/icons/hicolor/{size}/apps")
+                os.makedirs(dst_dir, exist_ok=True)
+                shutil.copy2(src, os.path.join(dst_dir, f"{BIN_NAME}.png"))
+
+    # Chromium SUID sandbox helper
+    sandbox = os.path.join(staging, INSTALL_DIR, "chrome-sandbox")
+    if os.path.isfile(sandbox):
+        os.chmod(sandbox, 0o4755)
+
+    md5s = []
+    for root, _dirs, files in os.walk(staging):
+        for name in files:
+            full = os.path.join(root, name)
+            if os.path.islink(full):
+                continue
+            rel = os.path.relpath(full, staging)
+            with open(full, "rb") as fh:
+                md5s.append((hashlib.md5(fh.read()).hexdigest(), rel))
+
+    out = os.path.join(workdir, "data.tar.xz")
+    with tarfile.open(out, "w:xz", preset=6) as tar:
+        for entry in sorted(os.listdir(staging)):
+            tar.add(os.path.join(staging, entry), arcname=f"./{entry}", filter=normalize)
+        link = tarfile.TarInfo(f"./usr/bin/{BIN_NAME}")
+        link.type = tarfile.SYMTYPE
+        link.linkname = f"/{INSTALL_DIR}/{BIN_NAME}"
+        link.mode = 0o777
+        link.uid = link.gid = 0
+        link.uname = link.gname = "root"
+        link.mtime = int(time.time())
+        tar.addfile(link)
+    return out, md5s
+
+
+def file_mode(arcname):
+    base = os.path.basename(arcname)
+    if base == "chrome-sandbox":
+        return 0o4755
+    if base in {"bruno", "electron", "chrome_crashpad_handler"}:
+        return 0o755
+    if base.endswith(".so") or ".so." in base or base.endswith(".node"):
+        return 0o755
+    return 0o644
+
+
+def normalize(ti):
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = "root"
+    ti.gname = "root"
+    ti.mtime = int(time.time())
+    # Windows cannot represent unix modes, so the archive carries them explicitly.
+    if ti.isdir():
+        ti.mode = 0o755
+    elif ti.issym():
+        ti.mode = 0o777
+    else:
+        ti.mode = file_mode(ti.name)
+    return ti
+
+
+def build_control_tar(control_txt, md5s, workdir):
+    staging = os.path.join(workdir, "control")
+    if os.path.isdir(staging):
+        shutil.rmtree(staging)
+    os.makedirs(staging)
+
+    with open(os.path.join(staging, "control"), "w", encoding="utf-8") as fh:
+        fh.write(control_txt)
+    os.chmod(os.path.join(staging, "control"), 0o644)
+
+    with open(os.path.join(staging, "md5sums"), "w", encoding="utf-8") as fh:
+        for digest, rel in sorted(md5s, key=lambda x: x[1]):
+            fh.write(f"{digest}  {rel}\n")
+    os.chmod(os.path.join(staging, "md5sums"), 0o644)
+
+    for name, body in (("postinst", POSTINST), ("postrm", POSTRM)):
+        path = os.path.join(staging, name)
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(body)
+
+    modes = {"control": 0o644, "md5sums": 0o644, "postinst": 0o755, "postrm": 0o755}
+    out = os.path.join(workdir, "control.tar.xz")
+    with tarfile.open(out, "w:xz", preset=6) as tar:
+        for name in sorted(os.listdir(staging)):
+            full = os.path.join(staging, name)
+            info = tar.gettarinfo(full, arcname=f"./{name}")
+            info.mode = modes.get(name, 0o644)
+            info.uid = info.gid = 0
+            info.uname = info.gname = "root"
+            info.mtime = int(time.time())
+            with open(full, "rb") as fh:
+                tar.addfile(info, fh)
+    return out
+
+
+def ar_append(fh, name, data, mode=0o100644):
+    header = (
+        f"{name + '/':<16}"
+        + f"{0:<12}"
+        + f"{0:<6}"
+        + f"{0:<6}"
+        + f"{mode:o}".ljust(8)
+        + f"{len(data):<10}"
+        + "`\n"
+    )
+    header = header.encode("ascii")
+    if len(header) != 60:
+        raise ValueError(f"bad ar header length {len(header)} for {name}")
+    fh.write(header)
+    fh.write(data)
+    if len(data) % 2:
+        fh.write(b"\n")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--app-dir", required=True, help="electron-builder dir output")
+    ap.add_argument("--version", required=True)
+    ap.add_argument("--arch", default="arm64")
+    ap.add_argument("--package", default="bruno")
+    ap.add_argument("--output", required=True)
+    ap.add_argument("--icon-dir", default="packages/bruno-electron/resources/icons/png")
+    ap.add_argument(
+        "--depends",
+        default=(
+            "libgtk-3-0,libnotify4,libnss3,libxss1,libxtst6,xdg-utils,"
+            "libatspi2.0-0,libuuid1,libsecret-1-0,libasound2"
+        ),
+    )
+    ap.add_argument("--maintainer", default="Bruno Software Inc <support@usebruno.com>")
+    ap.add_argument("--reuse-tar", action="store_true", help="reuse existing .uospkg/build/data.tar.xz")
+    args = ap.parse_args()
+
+    args.depends = [d.strip() for d in args.depends.split(",") if d.strip()]
+    app_dir = os.path.abspath(args.app_dir)
+    if not os.path.isdir(app_dir):
+        raise SystemExit(f"app dir not found: {app_dir}")
+
+    total = 0
+    for root, _dirs, files in os.walk(app_dir):
+        for name in files:
+            p = os.path.join(root, name)
+            if not os.path.islink(p):
+                total += os.path.getsize(p)
+    installed_kb = max(1, total // 1024)
+
+    workdir = os.path.abspath(".uospkg/build")
+    # Keep an existing payload so a re-run only rebuilds the archive, not the
+    # 490 MiB copy of the app directory.
+    os.makedirs(workdir, exist_ok=True)
+
+    data_tar_path = os.path.join(workdir, "data.tar.xz")
+    if args.reuse_tar and os.path.exists(data_tar_path):
+        staging = os.path.join(workdir, "data")
+        md5s = []
+        for root, _dirs, files in os.walk(staging):
+            for name in files:
+                full = os.path.join(root, name)
+                if os.path.islink(full):
+                    continue
+                with open(full, "rb") as fh:
+                    md5s.append((hashlib.md5(fh.read()).hexdigest(), os.path.relpath(full, staging)))
+        data_tar = data_tar_path
+        print(f"reusing existing data.tar.xz ({len(md5s)} files)")
+    else:
+        data_tar, md5s = build_data_tar(app_dir, args.icon_dir, workdir)
+    control_tar = build_control_tar(control_file(args, installed_kb), md5s, workdir)
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)) or ".", exist_ok=True)
+    with open(args.output, "wb") as out:
+        out.write(b"!<arch>\n")
+        ar_append(out, "debian-binary", b"2.0\n")
+        with open(control_tar, "rb") as fh:
+            ar_append(out, "control.tar.xz", fh.read())
+        with open(data_tar, "rb") as fh:
+            ar_append(out, "data.tar.xz", fh.read())
+
+    size_mb = os.path.getsize(args.output) / 1024 / 1024
+    print(f"wrote {args.output}  ({size_mb:.1f} MiB, installed {installed_kb/1024:.1f} MiB)")
+    print(f"files: {len(md5s)}, arch: {args.arch}, version: {args.version}")
+
+
+if __name__ == "__main__":
+    main()
