@@ -38,6 +38,9 @@ on:
       - 'scripts/make-deb.py'
       - 'scripts/check-glibc-baseline.py'
       - 'scripts/prepare-web.js'
+      # 主进程里针对 Linux 的启动开关（如 --enable-wayland-ime）也属于
+      # 打包产物的行为，改了就要重出包。
+      - 'packages/bruno-electron/src/**'
 
 permissions:
   contents: write
@@ -124,12 +127,16 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_rebuild || false }}
+          FORCE: ${{ inputs.force_rebuild || false }}
+          # 本工作流只在 workflow / scripts / src 变更时被 push 触发。这类提交
+          # 往往不改版本号，若仍按「Release 已存在就跳过」，修复就永远进不了
+          # 已发布的包。定时任务没有这个信号，继续按版本号去重。
+          PUSH_TRIGGERED: ${{ github.event_name == 'push' }}
         run: |
           set -euo pipefail
           tag="uos-v${{ steps.ver.outputs.version }}"
-          if [ "$FORCE" = "true" ]; then
-            echo "强制重建：$tag"
+          if [ "$FORCE" = "true" ] || [ "$PUSH_TRIGGERED" = "true" ]; then
+            echo "强制重建：$tag（force=$FORCE, push=$PUSH_TRIGGERED）"
             echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
