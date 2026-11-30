@@ -53,7 +53,21 @@ Keywords=api;http;rest;graphql;postman;insomnia;
 # autostart entries and `su`/`sudo -E`-less launches often do not, and then GTK
 # falls back to its "simple" IM context, which has no CJK support at all.
 LAUNCHER = """#!/bin/sh
-# Bruno launcher: make sure the input method is wired up before GTK loads.
+# Bruno launcher: make sure the input method is wired up before the app loads.
+#
+# Two separate problems are handled here.
+#
+# 1. On a Wayland session Chromium can only reach the compositor's IME through
+#    its own text-input path, which requires zwp_text_input_v3 support from the
+#    compositor. Several compositors (the one in UOS 1070 among them) do not
+#    implement it: --enable-wayland-ime is accepted but no focused-input event
+#    ever arrives, so fcitx5 never composes anything. Running through XWayland
+#    uses the long-established GTK/XIM path instead, which does work. Default
+#    to X11 on Wayland sessions; BRUNO_OZONE_PLATFORM=wayland opts back in.
+#
+# 2. On X11 (XWayland included) GTK reads GTK_IM_MODULE once while initialising
+#    and falls back to its "simple" context -- which has no CJK support at all
+#    -- when the variable is missing. Fill it in from whichever IME is running.
 if [ -z "${GTK_IM_MODULE:-}" ]; then
   ime_running() {
     command -v pgrep >/dev/null 2>&1 && pgrep -x "$1" >/dev/null 2>&1
@@ -70,6 +84,22 @@ if [ -z "${GTK_IM_MODULE:-}" ]; then
   export GTK_IM_MODULE QT_IM_MODULE XMODIFIERS
 fi
 
+ozone="${BRUNO_OZONE_PLATFORM:-}"
+if [ -z "$ozone" ]; then
+  if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    ozone=x11
+  fi
+fi
+# An explicit --ozone-platform on the command line always wins.
+for arg in "$@"; do
+  case "$arg" in
+    --ozone-platform|--ozone-platform=*) ozone="" ;;
+  esac
+done
+
+if [ -n "$ozone" ]; then
+  exec /@INSTALL_DIR@/@BIN@ --ozone-platform="$ozone" "$@"
+fi
 exec /@INSTALL_DIR@/@BIN@ "$@"
 """
 
