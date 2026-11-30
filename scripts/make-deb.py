@@ -8,7 +8,7 @@ deb container is assembled here with the standard library only.
 
 Layout produced:
   /opt/Bruno/...                    application payload
-  /usr/bin/bruno -> /opt/Bruno/bruno
+  /usr/bin/bruno                    launcher wrapper (exports IME env, execs payload)
   /usr/share/applications/bruno.desktop
   /usr/share/icons/hicolor/<size>/apps/bruno.png
 
@@ -42,6 +42,35 @@ StartupWMClass=Bruno
 Categories=Development;
 MimeType=x-scheme-handler/bruno;
 Keywords=api;http;rest;graphql;postman;insomnia;
+"""
+
+# /usr/bin/bruno is a wrapper rather than a symlink so that the input-method
+# environment can be repaired before Electron starts. GTK reads GTK_IM_MODULE
+# once, while initialising, so it has to be in the environment of the process
+# itself -- setting it later from the main process is too late.
+#
+# Session managers normally export these variables. Minimal sessions, custom
+# autostart entries and `su`/`sudo -E`-less launches often do not, and then GTK
+# falls back to its "simple" IM context, which has no CJK support at all.
+LAUNCHER = """#!/bin/sh
+# Bruno launcher: make sure the input method is wired up before GTK loads.
+if [ -z "${GTK_IM_MODULE:-}" ]; then
+  ime_running() {
+    command -v pgrep >/dev/null 2>&1 && pgrep -x "$1" >/dev/null 2>&1
+  }
+  if ime_running fcitx5 || ime_running fcitx; then
+    GTK_IM_MODULE=fcitx
+    QT_IM_MODULE=fcitx
+    XMODIFIERS=@im=fcitx
+  elif ime_running ibus-daemon; then
+    GTK_IM_MODULE=ibus
+    QT_IM_MODULE=ibus
+    XMODIFIERS=@im=ibus
+  fi
+  export GTK_IM_MODULE QT_IM_MODULE XMODIFIERS
+fi
+
+exec /@INSTALL_DIR@/@BIN@ "$@"
 """
 
 POSTINST = """#!/bin/sh
@@ -141,13 +170,16 @@ def build_data_tar(app_dir, icon_dir, workdir):
         os.makedirs(staging)
         shutil.copytree(app_dir, payload, symlinks=True)
 
-    # The /usr/bin symlink is written straight into the tarball: creating it on
-    # disk needs SeCreateSymbolicLinkPrivilege on Windows.
+    # /usr/bin/bruno is a real file (see LAUNCHER), not a symlink: the archive
+    # carries its mode explicitly because Windows cannot represent unix modes.
     bin_dir = os.path.join(staging, "usr/bin")
     os.makedirs(bin_dir, exist_ok=True)
-    link_stub = os.path.join(bin_dir, BIN_NAME)
-    if os.path.exists(link_stub) or os.path.islink(link_stub):
-        os.remove(link_stub)
+    launcher_path = os.path.join(bin_dir, BIN_NAME)
+    if os.path.exists(launcher_path) or os.path.islink(launcher_path):
+        os.remove(launcher_path)
+    with open(launcher_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(LAUNCHER.replace("@BIN@", BIN_NAME).replace("@INSTALL_DIR@", INSTALL_DIR))
+    os.chmod(launcher_path, 0o755)
 
     apps_dir = os.path.join(staging, "usr/share/applications")
     os.makedirs(apps_dir, exist_ok=True)
@@ -192,14 +224,6 @@ def build_data_tar(app_dir, icon_dir, workdir):
     with tarfile.open(out, "w:xz", preset=6, format=tarfile.GNU_FORMAT) as tar:
         for entry in sorted(os.listdir(staging)):
             tar.add(os.path.join(staging, entry), arcname=f"./{entry}", filter=normalize)
-        link = tarfile.TarInfo(f"./usr/bin/{BIN_NAME}")
-        link.type = tarfile.SYMTYPE
-        link.linkname = f"/{INSTALL_DIR}/{BIN_NAME}"
-        link.mode = 0o777
-        link.uid = link.gid = 0
-        link.uname = link.gname = "root"
-        link.mtime = int(time.time())
-        tar.addfile(link)
     assert_dpkg_compatible(out)
     return out, md5s
 
@@ -311,7 +335,8 @@ def main():
         ),
     )
     ap.add_argument("--maintainer", default="Bruno Software Inc <support@usebruno.com>")
-    ap.add_argument("--reuse-tar", action="store_true", help="reuse existing .uospkg/build/data.tar.xz")
+    ap.add_argument("--reuse-tar", action="store_true", help="reuse existing data.tar.xz")
+    ap.add_argument("--workdir", default=".uospkg/build", help="scratch directory for staging")
     args = ap.parse_args()
 
     args.depends = [d.strip() for d in args.depends.split(",") if d.strip()]
@@ -327,7 +352,7 @@ def main():
                 total += os.path.getsize(p)
     installed_kb = max(1, total // 1024)
 
-    workdir = os.path.abspath(".uospkg/build")
+    workdir = os.path.abspath(args.workdir)
     # Keep an existing payload so a re-run only rebuilds the archive, not the
     # 490 MiB copy of the app directory.
     os.makedirs(workdir, exist_ok=True)

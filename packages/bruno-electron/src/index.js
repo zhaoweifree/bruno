@@ -35,6 +35,19 @@ if (os.platform() === 'linux') {
   // to address https://github.com/usebruno/bruno/issues/5471
   // Runtime sets the default version to 3, refs https://github.com/electron/electron/pull/44426
   app.commandLine.appendSwitch('xdg-portal-required-version', '4');
+
+  // Chromium only talks to the compositor's input method through its Wayland
+  // text-input path, and that path is off unless this switch is present:
+  // see IsImeEnabled() in ui/ozone/platform/wayland/host/
+  // wayland_input_method_context.cc, which ends with "Do not enable wayland
+  // IME by default." Without it fcitx5/ibus never learns that an input field
+  // has focus, so CJK composition silently does nothing on Wayland sessions.
+  // The switch is ignored by the X11 backend, so it is safe to pass whenever
+  // the session is Wayland or the app may be running under XWayland.
+  const isWaylandSession = process.env.XDG_SESSION_TYPE === 'wayland' || Boolean(process.env.WAYLAND_DISPLAY);
+  if (isWaylandSession) {
+    app.commandLine.appendSwitch('enable-wayland-ime');
+  }
 }
 
 if (isBenchmarkEnabled()) {

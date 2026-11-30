@@ -195,7 +195,12 @@ jobs:
             printf '包内所有 ELF 的最高 GLIBC 引用为 2.28（Electron 本体仅需 2.25，'
             printf '@lydell/node-pty 已换成 glibc 2.28 基线的版本）。构建流程内置该基线检查，超出即中止。\n\n'
             printf '归档使用 GNU tar 头而非 PAX（dpkg 不识别 PAX 扩展头，会报 '
-            printf '"unsupported PAX tar header type x"）；control/md5sums 均为 POSIX 路径与 LF 换行，两者在打包时校验。\n'
+            printf '"unsupported PAX tar header type x"）；control/md5sums 均为 POSIX 路径与 LF 换行，两者在打包时校验。\n\n'
+            printf '**中文输入法**\n\n'
+            printf 'Wayland 会话下启动时自动附加 `--enable-wayland-ime`（Chromium 默认关闭 '
+            printf 'Wayland text-input，不开启则 fcitx5/ibus 收不到焦点，中文无法上屏）。'
+            printf '`/usr/bin/bruno` 是启动器脚本，若环境的 `GTK_IM_MODULE` 为空，'
+            printf '会探测 fcitx5/ibus 并补齐后重新 exec。\n'
           } > RELEASE_NOTES.md
 
           if gh release view "$tag" >/dev/null 2>&1; then
