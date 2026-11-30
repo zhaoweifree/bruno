@@ -20,6 +20,7 @@ Usage:
 import argparse
 import hashlib
 import io
+import lzma
 import os
 import shutil
 import stat
@@ -88,6 +89,48 @@ Description: Opensource API Client for Exploring and Testing APIs
 """
 
 
+def assert_dpkg_compatible(path):
+    """Reject archives dpkg cannot read.
+
+    Python defaults to PAX_FORMAT, which emits ``x`` extended headers for any
+    path longer than 100 bytes. Electron ships paths like
+    ./opt/Bruno/resources/app.asar.unpacked/node_modules/@lydell/node-pty-linux-arm64/prebuilds/linux-arm64/
+    so PAX headers are unavoidable with the default format, and dpkg fails with
+    "unsupported PAX tar header type 'x'". GNU_FORMAT encodes the same long
+    names with the ``L`` header dpkg does understand.
+    """
+    bad = []
+    long_names = 0
+    with lzma.open(path, "rb") as fh:
+        while True:
+            hdr = fh.read(512)
+            if len(hdr) < 512 or hdr == b"\0" * 512:
+                break
+            typeflag = hdr[156:157].decode("latin1")
+            raw_size = hdr[124:136].split(b"\0")[0].decode("ascii", "replace").strip()
+            try:
+                size = int(raw_size, 8) if raw_size else 0
+            except ValueError:
+                size = 0
+            if typeflag in ("x", "g"):
+                name = hdr[0:100].split(b"\0")[0].decode("utf-8", "replace")
+                bad.append((typeflag, name))
+            elif typeflag == "L":
+                long_names += 1
+            remaining = ((size + 511) // 512) * 512
+            while remaining > 0:
+                chunk = min(remaining, 1 << 20)
+                if not fh.read(chunk):
+                    remaining = 0
+                remaining -= chunk
+    if bad:
+        raise SystemExit(
+            f"!! {os.path.basename(path)} contains {len(bad)} PAX header(s) dpkg cannot read: "
+            + ", ".join(f"{t}:{n}" for t, n in bad[:3])
+        )
+    print(f"    {os.path.basename(path)}: GNU 格式校验通过（{long_names} 个长路径用 L 头编码，0 个 PAX 头）")
+
+
 def build_data_tar(app_dir, icon_dir, workdir):
     """Create data.tar.xz and return (path, list of (md5, relpath))."""
     staging = os.path.join(workdir, "data")
@@ -108,7 +151,7 @@ def build_data_tar(app_dir, icon_dir, workdir):
 
     apps_dir = os.path.join(staging, "usr/share/applications")
     os.makedirs(apps_dir, exist_ok=True)
-    with open(os.path.join(apps_dir, f"{BIN_NAME}.desktop"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(apps_dir, f"{BIN_NAME}.desktop"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(DESKTOP_ENTRY.format(bin=BIN_NAME))
     os.chmod(os.path.join(apps_dir, f"{BIN_NAME}.desktop"), 0o644)
 
@@ -141,12 +184,12 @@ def build_data_tar(app_dir, icon_dir, workdir):
             full = os.path.join(root, name)
             if os.path.islink(full):
                 continue
-            rel = os.path.relpath(full, staging)
+            rel = os.path.relpath(full, staging).replace(os.sep, "/")
             with open(full, "rb") as fh:
                 md5s.append((hashlib.md5(fh.read()).hexdigest(), rel))
 
     out = os.path.join(workdir, "data.tar.xz")
-    with tarfile.open(out, "w:xz", preset=6) as tar:
+    with tarfile.open(out, "w:xz", preset=6, format=tarfile.GNU_FORMAT) as tar:
         for entry in sorted(os.listdir(staging)):
             tar.add(os.path.join(staging, entry), arcname=f"./{entry}", filter=normalize)
         link = tarfile.TarInfo(f"./usr/bin/{BIN_NAME}")
@@ -157,6 +200,7 @@ def build_data_tar(app_dir, icon_dir, workdir):
         link.uname = link.gname = "root"
         link.mtime = int(time.time())
         tar.addfile(link)
+    assert_dpkg_compatible(out)
     return out, md5s
 
 
@@ -193,12 +237,13 @@ def build_control_tar(control_txt, md5s, workdir):
         shutil.rmtree(staging)
     os.makedirs(staging)
 
-    with open(os.path.join(staging, "control"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(staging, "control"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(control_txt)
     os.chmod(os.path.join(staging, "control"), 0o644)
 
-    with open(os.path.join(staging, "md5sums"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(staging, "md5sums"), "w", encoding="utf-8", newline="\n") as fh:
         for digest, rel in sorted(md5s, key=lambda x: x[1]):
+            assert "\\" not in rel, f"md5sums 路径必须使用正斜杠: {rel}"
             fh.write(f"{digest}  {rel}\n")
     os.chmod(os.path.join(staging, "md5sums"), 0o644)
 
@@ -207,9 +252,17 @@ def build_control_tar(control_txt, md5s, workdir):
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(body)
 
+    # Windows text mode would turn these into CRLF. dpkg keeps the CR as part
+    # of the field value / file name, so force LF and check the result.
+    for name in ("control", "md5sums", "postinst", "postrm"):
+        with open(os.path.join(staging, name), "rb") as fh:
+            body = fh.read()
+        if b"\r" in body:
+            raise SystemExit(f"!! {name} 中存在 CR 字符，dpkg 会把它当作内容的一部分")
+
     modes = {"control": 0o644, "md5sums": 0o644, "postinst": 0o755, "postrm": 0o755}
     out = os.path.join(workdir, "control.tar.xz")
-    with tarfile.open(out, "w:xz", preset=6) as tar:
+    with tarfile.open(out, "w:xz", preset=6, format=tarfile.GNU_FORMAT) as tar:
         for name in sorted(os.listdir(staging)):
             full = os.path.join(staging, name)
             info = tar.gettarinfo(full, arcname=f"./{name}")
@@ -219,6 +272,7 @@ def build_control_tar(control_txt, md5s, workdir):
             info.mtime = int(time.time())
             with open(full, "rb") as fh:
                 tar.addfile(info, fh)
+    assert_dpkg_compatible(out)
     return out
 
 
