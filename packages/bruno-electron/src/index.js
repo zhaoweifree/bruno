@@ -98,8 +98,11 @@ function runningImeDaemon() {
       } catch {}
     }
   } catch {}
-  if (seen.has('fcitx5')) return 'fcitx5';
+  // Same order as the launcher: a running fcitx4 means the machine types with
+  // fcitx4 (fcitx5 cannot be used on UOS 1070), and a leftover fcitx5 must not
+  // be mistaken for the daemon in charge.
   if (seen.has('fcitx')) return 'fcitx';
+  if (seen.has('fcitx5')) return 'fcitx5';
   if (seen.has('ibus-daemon')) return 'ibus';
   return '';
 }

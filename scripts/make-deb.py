@@ -166,12 +166,20 @@ module_installed() {
 # Which IME is in charge? A running daemon wins; an installed binary is the
 # next best guess, since GTK_IM_MODULE is normally exported for the session
 # whether or not the daemon has started yet.
+#
+# fcitx4 comes first on purpose. On UOS 1070 arm64 fcitx5 cannot be used -- it
+# installs, autostarts, and then input stops working everywhere -- so fcitx4 is
+# the daemon such a machine actually types with. Because fcitx5 also registers
+# the XIM server name "fcitx", a leftover fcitx5 process would otherwise be
+# picked here, get handed the fcitx5 module (or win the XIM name), and produce
+# the very "installed fcitx5, lost the keyboard" state this launcher exists to
+# avoid. A real fcitx5-only machine has no fcitx4 running, so it still wins.
 detect_daemon() {
-  if proc_running fcitx5; then echo fcitx5; return; fi
   if proc_running fcitx; then echo fcitx; return; fi
+  if proc_running fcitx5; then echo fcitx5; return; fi
   if proc_running ibus-daemon; then echo ibus; return; fi
-  if command -v fcitx5 >/dev/null 2>&1; then echo fcitx5; return; fi
   if command -v fcitx >/dev/null 2>&1; then echo fcitx; return; fi
+  if command -v fcitx5 >/dev/null 2>&1; then echo fcitx5; return; fi
   if command -v ibus-daemon >/dev/null 2>&1; then echo ibus; return; fi
   echo ""
 }
@@ -283,6 +291,10 @@ say "origin desktop=${XDG_CURRENT_DESKTOP:-?} parent='$(parent_cmd)'"
 say "session=${XDG_SESSION_TYPE:-?} wayland=${WAYLAND_DISPLAY:-none} display=${DISPLAY:-none}"
 say "in    GTK_IM_MODULE='$in_gtk' QT_IM_MODULE='$in_qt' XMODIFIERS='$in_xmod'"
 say "probe fcitx5=$(proc_running fcitx5 && echo run || echo -) fcitx=$(proc_running fcitx && echo run || echo -) ibus=$(proc_running ibus-daemon && echo run || echo -)"
+if proc_running fcitx && proc_running fcitx5; then
+  say "warn  fcitx4 and fcitx5 are both running; they register the same XIM name,"
+  say "warn  so whichever started first owns it. Uninstall fcitx5 if input stays dead."
+fi
 say "daemon='${daemon:-none}' chosen GTK_IM_MODULE='${ime:-<inherit>}' XMODIFIERS='${XMODIFIERS:-}'"
 say "modules fcitx5=$(module_installed fcitx5 && echo yes || echo -) fcitx=$(module_installed fcitx && echo yes || echo -) ibus=$(module_installed ibus && echo yes || echo -) xim=$(module_installed xim && echo yes || echo -)"
 say "xim   servers='$(xim_servers)'"
