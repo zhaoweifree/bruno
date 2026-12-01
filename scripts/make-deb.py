@@ -64,12 +64,19 @@ LAUNCHER = """#!/bin/sh
 #    instead, which does work. Default to X11 on Wayland sessions;
 #    BRUNO_OZONE_PLATFORM=wayland opts back into native Wayland.
 #
-# 2. GTK reads GTK_IM_MODULE once, while initialising, and silently falls back
-#    to its "simple" context -- no CJK support at all -- when the value names a
-#    module that is not installed. A stale value is worse than a missing one:
-#    GTK_IM_MODULE=xim still commits characters but loses the candidate popup
-#    under XWayland, which looks exactly like "Chinese works, no candidates".
-#    Resolve the module from what is installed *and* actually running.
+# 2. GTK reads GTK_IM_MODULE once, while initialising, and silently ignores a
+#    value whose module is not installed -- falling back to its "simple"
+#    context. Which of fcitx / fcitx5 / ibus / xim is loadable depends on what
+#    the distro shipped, and desktop sessions sometimes export a value that
+#    only makes sense for their native toolkit (UOS exports one meant for
+#    Wayland surfaces). Pick a module that is installed and belongs to the IME
+#    that is actually running, and fall back to xim, which works with any of
+#    them as long as XMODIFIERS points at the daemon.
+#
+# Sourced before the decision: ~/.config/bruno/launcher.env (shell syntax), so a
+# wrong guess on a particular machine can be corrected with
+#   BRUNO_GTK_IM_MODULE=xim
+# without rebuilding the package.
 #
 # Every decision is appended to $XDG_RUNTIME_DIR/bruno-launcher.log so a
 # "no candidates" report can be diagnosed from the device instead of guessed at.
@@ -82,6 +89,9 @@ if [ -f "$log_file" ] && [ "$(wc -c < "$log_file" 2>/dev/null || echo 0)" -gt 13
   : > "$log_file" 2>/dev/null
 fi
 say() { printf '%s\\n' "$*" >> "$log_file" 2>/dev/null; }
+
+user_conf="${XDG_CONFIG_HOME:-$HOME/.config}/bruno/launcher.env"
+[ -r "$user_conf" ] && . "$user_conf"
 
 in_gtk="${GTK_IM_MODULE:-}"
 in_qt="${QT_IM_MODULE:-}"
@@ -115,55 +125,54 @@ module_installed() {
   return 1
 }
 
-detect_ime() {
-  if proc_running fcitx5; then
-    if module_installed fcitx5; then echo fcitx5; return; fi
-    if module_installed fcitx; then echo fcitx; return; fi
-  fi
-  if proc_running fcitx; then
-    if module_installed fcitx; then echo fcitx; return; fi
-  fi
-  if proc_running ibus-daemon; then
-    if module_installed ibus; then echo ibus; return; fi
-  fi
+# Which IME is in charge? A running daemon wins; an installed binary is the
+# next best guess, since GTK_IM_MODULE is normally exported for the session
+# whether or not the daemon has started yet.
+detect_daemon() {
+  if proc_running fcitx5; then echo fcitx5; return; fi
+  if proc_running fcitx; then echo fcitx; return; fi
+  if proc_running ibus-daemon; then echo ibus; return; fi
+  if command -v fcitx5 >/dev/null 2>&1; then echo fcitx5; return; fi
+  if command -v fcitx >/dev/null 2>&1; then echo fcitx; return; fi
+  if command -v ibus-daemon >/dev/null 2>&1; then echo ibus; return; fi
   echo ""
 }
 
-# A session value is only worth keeping when its module is actually installed.
-usable_ime() {
+# Native module for that daemon, else xim (which front-ends fcitx and ibus
+# alike), else nothing.
+module_for_daemon() {
   case "${1:-}" in
-    fcitx|fcitx5|ibus) module_installed "$1" && echo "$1" ;;
+    fcitx5) if module_installed fcitx5; then echo fcitx5; return; fi ;;
+    fcitx)  if module_installed fcitx;  then echo fcitx;  return; fi ;;
+    ibus)   if module_installed ibus;   then echo ibus;   return; fi ;;
   esac
+  if module_installed xim; then echo xim; return; fi
+  echo ""
 }
 
+daemon=""
 ime="${BRUNO_GTK_IM_MODULE:-}"
-detected=""
 if [ -z "$ime" ]; then
-  detected="$(detect_ime)"
-  ime="$detected"
+  daemon="$(detect_daemon)"
+  if [ -n "$daemon" ]; then ime="$(module_for_daemon "$daemon")"; fi
 fi
-[ -n "$ime" ] || ime="$(usable_ime "$in_gtk")"
-[ -n "$ime" ] || ime="$(usable_ime "$in_qt")"
-# Nothing is running yet (the IME may be starting later in the session). Fall
-# back to an installed binary: GTK_IM_MODULE is normally exported whether or not
-# the daemon has started, and the module simply connects once it does.
-if [ -z "$ime" ] && command -v fcitx5 >/dev/null 2>&1 && module_installed fcitx5; then
-  ime=fcitx5
-fi
-if [ -z "$ime" ] && command -v fcitx >/dev/null 2>&1 && module_installed fcitx; then
-  ime=fcitx
-fi
-if [ -z "$ime" ] && command -v ibus-daemon >/dev/null 2>&1 && module_installed ibus; then
-  ime=ibus
+# Keep the session's own value only when GTK could actually load it.
+if [ -z "$ime" ]; then
+  case "$in_gtk" in
+    fcitx|fcitx5|ibus|xim) if module_installed "$in_gtk"; then ime="$in_gtk"; fi ;;
+  esac
 fi
 
-# Only overwrite when the decision is backed by something installed. Leaving a
-# session value untouched is safer than clearing it: GTK_IM_MODULE=xim at least
-# commits characters on a machine where no supported IME could be found.
 if [ -n "$ime" ]; then
+  case "$daemon" in
+    ibus) ime_name=ibus ;;
+    "") case "$ime" in ibus) ime_name=ibus ;; *) ime_name=fcitx ;; esac ;;
+    *) ime_name=fcitx ;;
+  esac
+  ime_name="${BRUNO_IME_NAME:-$ime_name}"
   GTK_IM_MODULE="$ime"
-  QT_IM_MODULE="$ime"
-  XMODIFIERS="@im=$ime"
+  QT_IM_MODULE="$ime_name"
+  XMODIFIERS="@im=$ime_name"
   export GTK_IM_MODULE QT_IM_MODULE XMODIFIERS
 fi
 
@@ -184,7 +193,8 @@ say "--- $(date '+%F %T' 2>/dev/null) uid=$(id -u 2>/dev/null)"
 say "session=${XDG_SESSION_TYPE:-?} wayland=${WAYLAND_DISPLAY:-none} display=${DISPLAY:-none}"
 say "in    GTK_IM_MODULE='$in_gtk' QT_IM_MODULE='$in_qt' XMODIFIERS='$in_xmod'"
 say "probe fcitx5=$(proc_running fcitx5 && echo run || echo -) fcitx=$(proc_running fcitx && echo run || echo -) ibus=$(proc_running ibus-daemon && echo run || echo -)"
-say "ime   detected='$detected' chosen='${ime:-<inherit>}' ozone='${ozone:-native}'"
+say "daemon='${daemon:-none}' chosen GTK_IM_MODULE='${ime:-<inherit>}' XMODIFIERS='${XMODIFIERS:-}'"
+say "modules fcitx5=$(module_installed fcitx5 && echo yes || echo -) fcitx=$(module_installed fcitx && echo yes || echo -) ibus=$(module_installed ibus && echo yes || echo -) xim=$(module_installed xim && echo yes || echo -)"
 
 if [ -n "$ozone" ]; then
   say "exec  /@INSTALL_DIR@/@BIN@ --ozone-platform=$ozone $*"
