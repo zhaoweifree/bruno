@@ -86,17 +86,22 @@ function appendLauncherLog(line) {
   } catch {}
 }
 
-function imeDaemonRunning() {
+function runningImeDaemon() {
   const wanted = new Set(['fcitx5', 'fcitx', 'ibus-daemon']);
+  const seen = new Set();
   try {
     for (const pid of fs.readdirSync('/proc')) {
       if (!/^\d+$/.test(pid)) continue;
       try {
-        if (wanted.has(fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim())) return true;
+        const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+        if (wanted.has(comm)) seen.add(comm);
       } catch {}
     }
   } catch {}
-  return false;
+  if (seen.has('fcitx5')) return 'fcitx5';
+  if (seen.has('fcitx')) return 'fcitx';
+  if (seen.has('ibus-daemon')) return 'ibus';
+  return '';
 }
 
 function gtkImeModuleAvailable(name) {
@@ -127,13 +132,23 @@ function gtkImeModuleAvailable(name) {
   return false;
 }
 
-function imeEnvironmentUnusable() {
+function imeEnvironmentUnusable(daemon) {
   const module = process.env.GTK_IM_MODULE || '';
   if (!module) return true;
   // XIM only exists as a client/server pair, and the server is named by
   // XMODIFIERS. Without it the module loads and then does nothing.
   if (module === 'xim') return !/^@im=.+/.test(process.env.XMODIFIERS || '');
-  return !gtkImeModuleAvailable(module);
+  if (!gtkImeModuleAvailable(module)) return true;
+  // The module can be installed and still be the wrong one: fcitx4's module
+  // talks to the fcitx4 daemon only, so with fcitx5 running (a machine where
+  // fcitx5 was installed but never got an input method configured, say) it
+  // loads, connects to nothing, and swallows every keystroke. A session that
+  // exports GTK_IM_MODULE=fcitx keeps doing that long after the daemon it was
+  // written for stopped being the one in charge.
+  if (module === 'fcitx5') return daemon !== 'fcitx5';
+  if (module === 'fcitx') return daemon !== 'fcitx';
+  if (module === 'ibus') return daemon !== 'ibus';
+  return false;
 }
 
 function relaunchThroughLauncher() {
@@ -149,8 +164,9 @@ function relaunchThroughLauncher() {
     }
   });
   if (!launcher) return false;
-  if (!imeDaemonRunning()) return false;
-  if (!imeEnvironmentUnusable()) return false;
+  const daemon = runningImeDaemon();
+  if (!daemon) return false;
+  if (!imeEnvironmentUnusable(daemon)) return false;
 
   try {
     const child = nodeChildProcess.spawn(launcher, process.argv.slice(1), {
@@ -160,8 +176,8 @@ function relaunchThroughLauncher() {
     });
     child.unref();
     appendLauncherLog(
-      `app   launched without a usable input method (GTK_IM_MODULE='${process.env.GTK_IM_MODULE || ''}' ` +
-        `XMODIFIERS='${process.env.XMODIFIERS || ''}'), re-exec via ${launcher}`
+      `app   unusable input method (GTK_IM_MODULE='${process.env.GTK_IM_MODULE || ''}' `
+      + `XMODIFIERS='${process.env.XMODIFIERS || ''}' daemon='${daemon}'), re-exec via ${launcher}`
     );
     return true;
   } catch (error) {
@@ -179,9 +195,10 @@ if (process.platform === 'linux' && app.isPackaged && process.env.BRUNO_IME_RELA
 
 if (process.platform === 'linux' && app.isPackaged) {
   appendLauncherLog(
-    `app   pid=${process.pid} GTK_IM_MODULE='${process.env.GTK_IM_MODULE || ''}' ` +
-      `XMODIFIERS='${process.env.XMODIFIERS || ''}' GDK_BACKEND='${process.env.GDK_BACKEND || ''}' ` +
-      `wrapper=${process.env.BRUNO_IME_RELAUNCH === '1' ? 'yes' : 'no'}`
+    `app   pid=${process.pid} daemon='${runningImeDaemon()}' `
+    + `GTK_IM_MODULE='${process.env.GTK_IM_MODULE || ''}' `
+    + `XMODIFIERS='${process.env.XMODIFIERS || ''}' GDK_BACKEND='${process.env.GDK_BACKEND || ''}' `
+    + `wrapper=${process.env.BRUNO_IME_RELAUNCH === '1' ? 'yes' : 'no'}`
   );
 }
 
