@@ -67,20 +67,42 @@ LAUNCHER = """#!/bin/sh
 #
 # 2. On X11 (XWayland included) GTK reads GTK_IM_MODULE once while initialising
 #    and falls back to its "simple" context -- which has no CJK support at all
-#    -- when the variable is missing. Fill it in from whichever IME is running.
-if [ -z "${GTK_IM_MODULE:-}" ]; then
-  ime_running() {
-    command -v pgrep >/dev/null 2>&1 && pgrep -x "$1" >/dev/null 2>&1
-  }
+#    -- when the variable is missing. A wrong value fails more subtly:
+#    GTK_IM_MODULE=xim still commits characters but loses the candidate popup
+#    under XWayland. Normalise it to the IME that is actually running.
+ime_running() {
+  command -v pgrep >/dev/null 2>&1 && pgrep -x "$1" >/dev/null 2>&1
+}
+
+# Pick the IME that is actually running instead of trusting the session's
+# value. A stale GTK_IM_MODULE=xim makes GTK talk XIM rather than the fcitx
+# module; under XWayland XIM still commits characters but loses the candidate
+# popup, which looks exactly like "Chinese works, no candidates". Only values
+# that name a running IME are kept; anything else is replaced by detection.
+# BRUNO_GTK_IM_MODULE overrides the whole thing.
+ime="${BRUNO_GTK_IM_MODULE:-}"
+if [ -z "$ime" ]; then
+  case "${GTK_IM_MODULE:-}" in
+    fcitx|fcitx5)
+      if ime_running fcitx5 || ime_running fcitx; then ime=fcitx; fi
+      ;;
+    ibus)
+      if ime_running ibus-daemon; then ime=ibus; fi
+      ;;
+  esac
+fi
+if [ -z "$ime" ]; then
   if ime_running fcitx5 || ime_running fcitx; then
-    GTK_IM_MODULE=fcitx
-    QT_IM_MODULE=fcitx
-    XMODIFIERS=@im=fcitx
+    ime=fcitx
   elif ime_running ibus-daemon; then
-    GTK_IM_MODULE=ibus
-    QT_IM_MODULE=ibus
-    XMODIFIERS=@im=ibus
+    ime=ibus
   fi
+fi
+
+if [ -n "$ime" ]; then
+  GTK_IM_MODULE="$ime"
+  QT_IM_MODULE="$ime"
+  XMODIFIERS="@im=$ime"
   export GTK_IM_MODULE QT_IM_MODULE XMODIFIERS
 fi
 
