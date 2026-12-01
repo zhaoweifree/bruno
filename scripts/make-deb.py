@@ -53,52 +53,113 @@ Keywords=api;http;rest;graphql;postman;insomnia;
 # autostart entries and `su`/`sudo -E`-less launches often do not, and then GTK
 # falls back to its "simple" IM context, which has no CJK support at all.
 LAUNCHER = """#!/bin/sh
-# Bruno launcher: make sure the input method is wired up before the app loads.
+# Bruno launcher: wire the input method up before GTK initialises and pick an
+# ozone backend that can actually deliver CJK input on this machine.
 #
-# Two separate problems are handled here.
+# 1. Wayland sessions. Chromium only reaches the compositor IME through its own
+#    text-input path, which needs zwp_text_input_v3 from the compositor. Some
+#    compositors (UOS 1070's among them) do not implement it, so
+#    --enable-wayland-ime is accepted but no focused-input event ever arrives
+#    and fcitx composes nothing. XWayland uses the long-established GTK path
+#    instead, which does work. Default to X11 on Wayland sessions;
+#    BRUNO_OZONE_PLATFORM=wayland opts back into native Wayland.
 #
-# 1. On a Wayland session Chromium can only reach the compositor's IME through
-#    its own text-input path, which requires zwp_text_input_v3 support from the
-#    compositor. Several compositors (the one in UOS 1070 among them) do not
-#    implement it: --enable-wayland-ime is accepted but no focused-input event
-#    ever arrives, so fcitx5 never composes anything. Running through XWayland
-#    uses the long-established GTK/XIM path instead, which does work. Default
-#    to X11 on Wayland sessions; BRUNO_OZONE_PLATFORM=wayland opts back in.
-#
-# 2. On X11 (XWayland included) GTK reads GTK_IM_MODULE once while initialising
-#    and falls back to its "simple" context -- which has no CJK support at all
-#    -- when the variable is missing. A wrong value fails more subtly:
+# 2. GTK reads GTK_IM_MODULE once, while initialising, and silently falls back
+#    to its "simple" context -- no CJK support at all -- when the value names a
+#    module that is not installed. A stale value is worse than a missing one:
 #    GTK_IM_MODULE=xim still commits characters but loses the candidate popup
-#    under XWayland. Normalise it to the IME that is actually running.
-ime_running() {
-  command -v pgrep >/dev/null 2>&1 && pgrep -x "$1" >/dev/null 2>&1
+#    under XWayland, which looks exactly like "Chinese works, no candidates".
+#    Resolve the module from what is installed *and* actually running.
+#
+# Every decision is appended to $XDG_RUNTIME_DIR/bruno-launcher.log so a
+# "no candidates" report can be diagnosed from the device instead of guessed at.
+
+log_file="${XDG_RUNTIME_DIR:-/tmp}/bruno-launcher.log"
+if [ ! -d "${log_file%/*}" ] || [ ! -w "${log_file%/*}" ]; then
+  log_file=/tmp/bruno-launcher.log
+fi
+if [ -f "$log_file" ] && [ "$(wc -c < "$log_file" 2>/dev/null || echo 0)" -gt 131072 ]; then
+  : > "$log_file" 2>/dev/null
+fi
+say() { printf '%s\\n' "$*" >> "$log_file" 2>/dev/null; }
+
+in_gtk="${GTK_IM_MODULE:-}"
+in_qt="${QT_IM_MODULE:-}"
+in_xmod="${XMODIFIERS:-}"
+
+# Exact process-name lookup. pgrep is used when present, but the /proc scan is
+# the real implementation: a missing procps must not silently disable the whole
+# repair, which is what a pgrep-only version does.
+proc_running() {
+  if command -v pgrep >/dev/null 2>&1 && pgrep -x "$1" >/dev/null 2>&1; then
+    return 0
+  fi
+  for f in /proc/[0-9]*/comm; do
+    [ -r "$f" ] || continue
+    read -r name < "$f" 2>/dev/null || continue
+    [ "$name" = "$1" ] && return 0
+  done
+  return 1
 }
 
-# Pick the IME that is actually running instead of trusting the session's
-# value. A stale GTK_IM_MODULE=xim makes GTK talk XIM rather than the fcitx
-# module; under XWayland XIM still commits characters but loses the candidate
-# popup, which looks exactly like "Chinese works, no candidates". Only values
-# that name a running IME are kept; anything else is replaced by detection.
-# BRUNO_GTK_IM_MODULE overrides the whole thing.
-ime="${BRUNO_GTK_IM_MODULE:-}"
-if [ -z "$ime" ]; then
-  case "${GTK_IM_MODULE:-}" in
-    fcitx|fcitx5)
-      if ime_running fcitx5 || ime_running fcitx; then ime=fcitx; fi
-      ;;
-    ibus)
-      if ime_running ibus-daemon; then ime=ibus; fi
-      ;;
-  esac
-fi
-if [ -z "$ime" ]; then
-  if ime_running fcitx5 || ime_running fcitx; then
-    ime=fcitx
-  elif ime_running ibus-daemon; then
-    ime=ibus
+# Is this GTK IM module name installed? The immodules cache is what GTK itself
+# consults, so a name that is not in it is a name GTK cannot load.
+module_installed() {
+  for c in /usr/lib/*/gtk-3.0/3.0.0/immodules.cache /usr/lib/gtk-3.0/3.0.0/immodules.cache; do
+    [ -r "$c" ] || continue
+    grep -q "\\"$1\\"" "$c" 2>/dev/null && return 0
+  done
+  for f in /usr/lib/*/gtk-3.0/3.0.0/immodules/im-"$1".so; do
+    [ -e "$f" ] && return 0
+  done
+  return 1
+}
+
+detect_ime() {
+  if proc_running fcitx5; then
+    if module_installed fcitx5; then echo fcitx5; return; fi
+    if module_installed fcitx; then echo fcitx; return; fi
   fi
+  if proc_running fcitx; then
+    if module_installed fcitx; then echo fcitx; return; fi
+  fi
+  if proc_running ibus-daemon; then
+    if module_installed ibus; then echo ibus; return; fi
+  fi
+  echo ""
+}
+
+# A session value is only worth keeping when its module is actually installed.
+usable_ime() {
+  case "${1:-}" in
+    fcitx|fcitx5|ibus) module_installed "$1" && echo "$1" ;;
+  esac
+}
+
+ime="${BRUNO_GTK_IM_MODULE:-}"
+detected=""
+if [ -z "$ime" ]; then
+  detected="$(detect_ime)"
+  ime="$detected"
+fi
+[ -n "$ime" ] || ime="$(usable_ime "$in_gtk")"
+[ -n "$ime" ] || ime="$(usable_ime "$in_qt")"
+# Nothing is running yet (the IME may be starting later in the session). Fall
+# back to an installed binary: GTK_IM_MODULE is normally exported whether or not
+# the daemon has started, and the module simply connects once it does.
+if [ -z "$ime" ] && command -v fcitx5 >/dev/null 2>&1 && module_installed fcitx5; then
+  ime=fcitx5
+fi
+if [ -z "$ime" ] && command -v fcitx >/dev/null 2>&1 && module_installed fcitx; then
+  ime=fcitx
+fi
+if [ -z "$ime" ] && command -v ibus-daemon >/dev/null 2>&1 && module_installed ibus; then
+  ime=ibus
 fi
 
+# Only overwrite when the decision is backed by something installed. Leaving a
+# session value untouched is safer than clearing it: GTK_IM_MODULE=xim at least
+# commits characters on a machine where no supported IME could be found.
 if [ -n "$ime" ]; then
   GTK_IM_MODULE="$ime"
   QT_IM_MODULE="$ime"
@@ -119,9 +180,17 @@ for arg in "$@"; do
   esac
 done
 
+say "--- $(date '+%F %T' 2>/dev/null) uid=$(id -u 2>/dev/null)"
+say "session=${XDG_SESSION_TYPE:-?} wayland=${WAYLAND_DISPLAY:-none} display=${DISPLAY:-none}"
+say "in    GTK_IM_MODULE='$in_gtk' QT_IM_MODULE='$in_qt' XMODIFIERS='$in_xmod'"
+say "probe fcitx5=$(proc_running fcitx5 && echo run || echo -) fcitx=$(proc_running fcitx && echo run || echo -) ibus=$(proc_running ibus-daemon && echo run || echo -)"
+say "ime   detected='$detected' chosen='${ime:-<inherit>}' ozone='${ozone:-native}'"
+
 if [ -n "$ozone" ]; then
+  say "exec  /@INSTALL_DIR@/@BIN@ --ozone-platform=$ozone $*"
   exec /@INSTALL_DIR@/@BIN@ --ozone-platform="$ozone" "$@"
 fi
+say "exec  /@INSTALL_DIR@/@BIN@ $*"
 exec /@INSTALL_DIR@/@BIN@ "$@"
 """
 

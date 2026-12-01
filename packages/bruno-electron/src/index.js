@@ -42,10 +42,15 @@ if (os.platform() === 'linux') {
   // wayland_input_method_context.cc, which ends with "Do not enable wayland
   // IME by default." Without it fcitx5/ibus never learns that an input field
   // has focus, so CJK composition silently does nothing on Wayland sessions.
-  // The switch is ignored by the X11 backend, so it is safe to pass whenever
-  // the session is Wayland or the app may be running under XWayland.
+  // The switch is only meaningful for the Wayland ozone backend: it is ignored
+  // on X11, and passing it while running under XWayland (which the launcher
+  // selects on compositors without zwp_text_input_v3) just adds noise.
+  const ozoneArg = process.argv.find((arg) => arg.startsWith('--ozone-platform='));
+  const ozonePlatform = ozoneArg
+    ? ozoneArg.split('=').slice(1).join('=')
+    : app.commandLine.getSwitchValue('ozone-platform') || process.env.ELECTRON_OZONE_PLATFORM_HINT || '';
   const isWaylandSession = process.env.XDG_SESSION_TYPE === 'wayland' || Boolean(process.env.WAYLAND_DISPLAY);
-  if (isWaylandSession) {
+  if (isWaylandSession && ozonePlatform !== 'x11') {
     app.commandLine.appendSwitch('enable-wayland-ime');
   }
 }
