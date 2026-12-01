@@ -204,16 +204,14 @@ jobs:
             printf '归档使用 GNU tar 头而非 PAX（dpkg 不识别 PAX 扩展头，会报 '
             printf '"unsupported PAX tar header type x"）；control/md5sums 均为 POSIX 路径与 LF 换行，两者在打包时校验。\n\n'
             printf '**中文输入法**\n\n'
-            printf 'Wayland 会话下默认经 XWayland 运行（`--ozone-platform=x11`）。'
+            printf '启动器 `/usr/bin/bruno` 固定以 `--ozone-platform=x11`（XWayland）运行。'
             printf 'Chromium 的 Wayland 文本输入依赖合成器实现 `zwp_text_input_v3`，'
-            printf 'UOS 1070 的合成器没有实现，fcitx5 因此收不到焦点，中文无法上屏；'
+            printf 'UOS 1070 的合成器没有实现，fcitx 因此收不到焦点，中文无法上屏；'
             printf 'XWayland 下的 GTK/XIM 路径可用。需要原生 Wayland 时设 '
-            printf '`BRUNO_OZONE_PLATFORM=wayland`。`/usr/bin/bruno` 是启动器脚本，'
-            printf '环境缺少 `GTK_IM_MODULE` 时会探测 fcitx5/ibus 并补齐。\n\n'
-            printf '默认附加 `--disable-gpu`：开启 GPU 合成时 Chromium 在 X11 后端不再'
-            printf '同步输入法的光标矩形，fcitx 会把候选框画在窗口下沿的固定位置，'
-            printf '窗口最大化后候选框直接跑到屏幕外。需要开启硬件加速时设 '
-            printf '`BRUNO_DISABLE_GPU=0`，或在命令行显式传 `--use-gl=...`。\n'
+            printf '`BRUNO_OZONE_PLATFORM=wayland`。启动器还会探测 fcitx5/ibus 并补齐 '
+            printf '`GTK_IM_MODULE` 等变量。\n\n'
+            printf 'GPU 合成默认开启。若候选框不跟随光标，可设 `BRUNO_DISABLE_GPU=1`'
+            printf '（启动器追加 `--disable-gpu`）；命令行显式传 GPU 相关开关时以命令行为准。\n'
           } > RELEASE_NOTES.md
 
           if gh release view "$tag" >/dev/null 2>&1; then

@@ -56,13 +56,14 @@ LAUNCHER = """#!/bin/sh
 # Bruno launcher: wire the input method up before GTK initialises and pick an
 # ozone backend that can actually deliver CJK input on this machine.
 #
-# 1. Wayland sessions. Chromium only reaches the compositor IME through its own
-#    text-input path, which needs zwp_text_input_v3 from the compositor. Some
-#    compositors (UOS 1070's among them) do not implement it, so
-#    --enable-wayland-ime is accepted but no focused-input event ever arrives
-#    and fcitx composes nothing. XWayland uses the long-established GTK path
-#    instead, which does work. Default to X11 on Wayland sessions;
-#    BRUNO_OZONE_PLATFORM=wayland opts back into native Wayland.
+# 1. Chromium only reaches the compositor IME through its own text-input path,
+#    which needs zwp_text_input_v3 from the compositor. Some compositors (UOS
+#    1070's among them) do not implement it, so --enable-wayland-ime is
+#    accepted but no focused-input event ever arrives and fcitx composes
+#    nothing. XWayland uses the long-established GTK path instead, which does
+#    work, so the launcher always runs the app with --ozone-platform=x11.
+#    On an X11 session the flag is a no-op; BRUNO_OZONE_PLATFORM=wayland opts
+#    back into native Wayland.
 #
 # 2. GTK reads GTK_IM_MODULE once, while initialising, and silently ignores a
 #    value whose module is not installed -- falling back to its "simple"
@@ -73,13 +74,11 @@ LAUNCHER = """#!/bin/sh
 #    that is actually running, and fall back to xim, which works with any of
 #    them as long as XMODIFIERS points at the daemon.
 #
-# 3. GPU compositing is off by default. On the Ozone X11 backend Chromium stops
-#    keeping the IME caret rectangle in sync when compositing through the GPU:
-#    fcitx then draws the candidate window at a fixed offset below the window
-#    instead of at the caret, so the list drifts away from the cursor and leaves
-#    the screen entirely once the window is maximised. Disabling GPU keeps the
-#    caret updates flowing. BRUNO_DISABLE_GPU=0 restores compositing, and any
-#    explicit GPU switch on the command line is left alone.
+# 3. GPU compositing stays on. Disabling it is opt-in (BRUNO_DISABLE_GPU=1),
+#    kept as an escape hatch for machines where the candidate window stops
+#    following the caret: on the Ozone X11 backend Chromium can stop syncing
+#    the IME caret rectangle when compositing through the GPU, and fcitx then
+#    falls back to drawing the list below the window instead of at the caret.
 #
 # Sourced before the decision: ~/.config/bruno/launcher.env (shell syntax), so a
 # wrong guess on a particular machine can be corrected with
@@ -184,12 +183,10 @@ if [ -n "$ime" ]; then
   export GTK_IM_MODULE QT_IM_MODULE XMODIFIERS
 fi
 
-ozone="${BRUNO_OZONE_PLATFORM:-}"
-if [ -z "$ozone" ]; then
-  if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    ozone=x11
-  fi
-fi
+# Always default to X11/XWayland. On a plain X11 session the switch is a no-op,
+# so keeping it unconditional leaves no difference between launching from the
+# desktop, from the task bar and by hand.
+ozone="${BRUNO_OZONE_PLATFORM:-x11}"
 # An explicit --ozone-platform on the command line always wins.
 for arg in "$@"; do
   case "$arg" in
@@ -197,9 +194,10 @@ for arg in "$@"; do
   esac
 done
 
-# Same idea for compositing: only add the switch when the caller has not said
-# anything about the GPU, so a manual --use-gl=... or BRUNO_DISABLE_GPU=0 wins.
-add_gpu_off="${BRUNO_DISABLE_GPU:-1}"
+# Compositing stays on; disabling it is only a fallback for machines where the
+# candidate window refuses to follow the caret. Set BRUNO_DISABLE_GPU=1 to opt
+# in. Any explicit GPU switch on the command line still wins over both.
+add_gpu_off="${BRUNO_DISABLE_GPU:-0}"
 for arg in "$@"; do
   case "$arg" in
     --disable-gpu) add_gpu_off=0 ;;
