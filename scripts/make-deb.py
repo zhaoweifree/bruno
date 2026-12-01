@@ -29,6 +29,11 @@ import time
 
 INSTALL_DIR = "opt/Bruno"
 BIN_NAME = "bruno"
+# Electron's real executable. It is renamed on install so the launcher can take
+# the name every entry point points at: a desktop file, a dock pin or a shortcut
+# left over from an earlier build that calls /opt/Bruno/bruno directly all end
+# up in the wrapper instead of starting Electron bare.
+BIN_EXEC = "bruno.bin"
 
 DESKTOP_ENTRY = """[Desktop Entry]
 Name=Bruno
@@ -194,6 +199,20 @@ for arg in "$@"; do
   esac
 done
 
+# The window is an X11 one, so the GTK library Chromium loads for input methods
+# and file dialogs has to run on the X11 backend as well. A Wayland session
+# exports WAYLAND_DISPLAY, and GDK then picks its Wayland backend regardless of
+# how the app itself draws. On that backend GTK3 can only attach IM modules that
+# speak text-input-v3; an X11-only module such as fcitx4's is dropped, which
+# leaves the app with no input method at all. When it does load, the caret
+# rectangle reaches the IME without a window origin, and the candidate list ends
+# up pinned at a fixed spot at the bottom of the window instead of under the
+# cursor. Pin GDK to x11 whenever an X11 display is available.
+if [ -n "${DISPLAY:-}" ] && { [ -z "$ozone" ] || [ "$ozone" = "x11" ]; }; then
+  GDK_BACKEND="${BRUNO_GDK_BACKEND:-x11}"
+  export GDK_BACKEND
+fi
+
 # Compositing stays on; disabling it is only a fallback for machines where the
 # candidate window refuses to follow the caret. Set BRUNO_DISABLE_GPU=1 to opt
 # in. Any explicit GPU switch on the command line still wins over both.
@@ -212,7 +231,7 @@ say "in    GTK_IM_MODULE='$in_gtk' QT_IM_MODULE='$in_qt' XMODIFIERS='$in_xmod'"
 say "probe fcitx5=$(proc_running fcitx5 && echo run || echo -) fcitx=$(proc_running fcitx && echo run || echo -) ibus=$(proc_running ibus-daemon && echo run || echo -)"
 say "daemon='${daemon:-none}' chosen GTK_IM_MODULE='${ime:-<inherit>}' XMODIFIERS='${XMODIFIERS:-}'"
 say "modules fcitx5=$(module_installed fcitx5 && echo yes || echo -) fcitx=$(module_installed fcitx && echo yes || echo -) ibus=$(module_installed ibus && echo yes || echo -) xim=$(module_installed xim && echo yes || echo -)"
-say "gpu   disable-gpu=$([ "$add_gpu_off" = 1 ] && echo on || echo off) (BRUNO_DISABLE_GPU=${BRUNO_DISABLE_GPU:-default}) ozone='${ozone:-native}'"
+say "gpu   disable-gpu=$([ "$add_gpu_off" = 1 ] && echo on || echo off) (BRUNO_DISABLE_GPU=${BRUNO_DISABLE_GPU:-default}) ozone='${ozone:-native}' GDK_BACKEND='${GDK_BACKEND:-auto}'"
 
 if [ -n "$ozone" ]; then
   set -- --ozone-platform="$ozone" "$@"
@@ -221,8 +240,8 @@ if [ "$add_gpu_off" = "1" ]; then
   set -- --disable-gpu "$@"
 fi
 
-say "exec  /@INSTALL_DIR@/@BIN@ $*"
-exec /@INSTALL_DIR@/@BIN@ "$@"
+say "exec  /@INSTALL_DIR@/@EXEC_BIN@ $*"
+exec /@INSTALL_DIR@/@EXEC_BIN@ "$@"
 """
 
 POSTINST = """#!/bin/sh
@@ -322,16 +341,31 @@ def build_data_tar(app_dir, icon_dir, workdir):
         os.makedirs(staging)
         shutil.copytree(app_dir, payload, symlinks=True)
 
-    # /usr/bin/bruno is a real file (see LAUNCHER), not a symlink: the archive
-    # carries its mode explicitly because Windows cannot represent unix modes.
-    bin_dir = os.path.join(staging, "usr/bin")
-    os.makedirs(bin_dir, exist_ok=True)
-    launcher_path = os.path.join(bin_dir, BIN_NAME)
-    if os.path.exists(launcher_path) or os.path.islink(launcher_path):
-        os.remove(launcher_path)
-    with open(launcher_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(LAUNCHER.replace("@BIN@", BIN_NAME).replace("@INSTALL_DIR@", INSTALL_DIR))
-    os.chmod(launcher_path, 0o755)
+    # The Electron binary is renamed and the launcher takes its name. Without
+    # this, anything that calls /opt/Bruno/bruno directly -- a dock pin, a
+    # shortcut copied to the desktop by an earlier build, a shell alias --
+    # skips the wrapper and starts Electron with neither --ozone-platform nor
+    # the input-method environment, which is exactly the difference reported
+    # between "launch from the icon" and "launch from a terminal".
+    real_bin = os.path.join(payload, BIN_EXEC)
+    shipped_bin = os.path.join(payload, BIN_NAME)
+    if os.path.isfile(shipped_bin) and not os.path.islink(shipped_bin):
+        if os.path.exists(real_bin):
+            os.remove(real_bin)
+        os.replace(shipped_bin, real_bin)
+
+    # Two copies of the same wrapper: /usr/bin/bruno for the desktop entry and
+    # PATH, /opt/Bruno/bruno for every shortcut that points straight at the
+    # install directory.
+    launcher_body = LAUNCHER.replace("@EXEC_BIN@", BIN_EXEC).replace("@INSTALL_DIR@", INSTALL_DIR)
+    for rel in (f"{INSTALL_DIR}/{BIN_NAME}", f"usr/bin/{BIN_NAME}"):
+        dest = os.path.join(staging, rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if os.path.exists(dest) or os.path.islink(dest):
+            os.remove(dest)
+        with open(dest, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(launcher_body)
+        os.chmod(dest, 0o755)
 
     apps_dir = os.path.join(staging, "usr/share/applications")
     os.makedirs(apps_dir, exist_ok=True)
@@ -384,7 +418,7 @@ def file_mode(arcname):
     base = os.path.basename(arcname)
     if base == "chrome-sandbox":
         return 0o4755
-    if base in {"bruno", "electron", "chrome_crashpad_handler"}:
+    if base in {BIN_NAME, BIN_EXEC, "electron", "chrome_crashpad_handler"}:
         return 0o755
     if base.endswith(".so") or ".so." in base or base.endswith(".node"):
         return 0o755
