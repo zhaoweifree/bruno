@@ -73,6 +73,14 @@ LAUNCHER = """#!/bin/sh
 #    that is actually running, and fall back to xim, which works with any of
 #    them as long as XMODIFIERS points at the daemon.
 #
+# 3. GPU compositing is off by default. On the Ozone X11 backend Chromium stops
+#    keeping the IME caret rectangle in sync when compositing through the GPU:
+#    fcitx then draws the candidate window at a fixed offset below the window
+#    instead of at the caret, so the list drifts away from the cursor and leaves
+#    the screen entirely once the window is maximised. Disabling GPU keeps the
+#    caret updates flowing. BRUNO_DISABLE_GPU=0 restores compositing, and any
+#    explicit GPU switch on the command line is left alone.
+#
 # Sourced before the decision: ~/.config/bruno/launcher.env (shell syntax), so a
 # wrong guess on a particular machine can be corrected with
 #   BRUNO_GTK_IM_MODULE=xim
@@ -189,17 +197,32 @@ for arg in "$@"; do
   esac
 done
 
+# Same idea for compositing: only add the switch when the caller has not said
+# anything about the GPU, so a manual --use-gl=... or BRUNO_DISABLE_GPU=0 wins.
+add_gpu_off="${BRUNO_DISABLE_GPU:-1}"
+for arg in "$@"; do
+  case "$arg" in
+    --disable-gpu) add_gpu_off=0 ;;
+    --enable-gpu|--enable-gpu-rasterization|--ignore-gpu-blocklist) add_gpu_off=0 ;;
+    --use-gl=*|--use-angle=*|--use-vulkan=*) add_gpu_off=0 ;;
+  esac
+done
+
 say "--- $(date '+%F %T' 2>/dev/null) uid=$(id -u 2>/dev/null)"
 say "session=${XDG_SESSION_TYPE:-?} wayland=${WAYLAND_DISPLAY:-none} display=${DISPLAY:-none}"
 say "in    GTK_IM_MODULE='$in_gtk' QT_IM_MODULE='$in_qt' XMODIFIERS='$in_xmod'"
 say "probe fcitx5=$(proc_running fcitx5 && echo run || echo -) fcitx=$(proc_running fcitx && echo run || echo -) ibus=$(proc_running ibus-daemon && echo run || echo -)"
 say "daemon='${daemon:-none}' chosen GTK_IM_MODULE='${ime:-<inherit>}' XMODIFIERS='${XMODIFIERS:-}'"
 say "modules fcitx5=$(module_installed fcitx5 && echo yes || echo -) fcitx=$(module_installed fcitx && echo yes || echo -) ibus=$(module_installed ibus && echo yes || echo -) xim=$(module_installed xim && echo yes || echo -)"
+say "gpu   disable-gpu=$([ "$add_gpu_off" = 1 ] && echo on || echo off) (BRUNO_DISABLE_GPU=${BRUNO_DISABLE_GPU:-default}) ozone='${ozone:-native}'"
 
 if [ -n "$ozone" ]; then
-  say "exec  /@INSTALL_DIR@/@BIN@ --ozone-platform=$ozone $*"
-  exec /@INSTALL_DIR@/@BIN@ --ozone-platform="$ozone" "$@"
+  set -- --ozone-platform="$ozone" "$@"
 fi
+if [ "$add_gpu_off" = "1" ]; then
+  set -- --disable-gpu "$@"
+fi
+
 say "exec  /@INSTALL_DIR@/@BIN@ $*"
 exec /@INSTALL_DIR@/@BIN@ "$@"
 """
