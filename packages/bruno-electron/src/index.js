@@ -3,6 +3,7 @@ const path = require('path');
 const { execSync } = require('node:child_process');
 const isDev = require('electron-is-dev');
 const os = require('os');
+const nodeChildProcess = require('node:child_process');
 const { initializeShellEnv, waitForShellEnv } = require('./store/shell-env-state');
 const { percentageToZoomLevel } = require('@usebruno/common');
 const { isBenchmarkEnabled } = require('./utils/benchmark');
@@ -57,6 +58,131 @@ if (os.platform() === 'linux') {
 
 if (isBenchmarkEnabled()) {
   app.commandLine.appendSwitch('enable-precise-memory-info');
+}
+
+// ---------------------------------------------------------------------------
+// Input-method repair, part two: never trust the entry point.
+//
+// The Debian launcher exports GTK_IM_MODULE / XMODIFIERS before GTK
+// initialises, but a desktop icon, a dock pin or a shortcut copied from an
+// earlier build can still start this binary directly. GTK reads the input
+// method environment exactly once, while it creates its IM context, so setting
+// the variables from JavaScript here is too late -- the process already has
+// GTK's "simple" context, which has no CJK support.
+//
+// Re-exec through the wrapper instead, with a marker so the second run does not
+// repeat the exercise. This is what makes "typing works from a terminal but not
+// from the icon" stop happening: whichever path the icon takes, the process
+// that opens the window has the environment the wrapper would have given it.
+// ---------------------------------------------------------------------------
+function appendLauncherLog(line) {
+  const dir = process.env.XDG_RUNTIME_DIR || '/tmp';
+  const file = path.join(dir, 'bruno-launcher.log');
+  try {
+    if (fs.statSync(file).size > 131072) fs.truncateSync(file, 0);
+  } catch {}
+  try {
+    fs.appendFileSync(file, `${line}\n`);
+  } catch {}
+}
+
+function imeDaemonRunning() {
+  const wanted = new Set(['fcitx5', 'fcitx', 'ibus-daemon']);
+  try {
+    for (const pid of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(pid)) continue;
+      try {
+        if (wanted.has(fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim())) return true;
+      } catch {}
+    }
+  } catch {}
+  return false;
+}
+
+function gtkImeModuleAvailable(name) {
+  if (!name) return false;
+  const dirs = [];
+  for (const base of ['/usr/lib', '/usr/lib64', '/usr/local/lib']) {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(base);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      dirs.push(path.join(base, entry, 'gtk-3.0', '3.0.0', 'immodules'));
+      dirs.push(path.join(base, entry, 'gtk-3.0', 'immodules'));
+    }
+    dirs.push(path.join(base, 'gtk-3.0', '3.0.0', 'immodules'));
+  }
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    if (fs.existsSync(path.join(dir, `im-${name}.so`))) return true;
+    if (fs.existsSync(path.join(dir, `libim-${name}.so`))) return true;
+    const cache = path.join(dir, '..', 'immodules.cache');
+    try {
+      if (fs.readFileSync(cache, 'utf8').includes(`"${name}"`)) return true;
+    } catch {}
+  }
+  return false;
+}
+
+function imeEnvironmentUnusable() {
+  const module = process.env.GTK_IM_MODULE || '';
+  if (!module) return true;
+  // XIM only exists as a client/server pair, and the server is named by
+  // XMODIFIERS. Without it the module loads and then does nothing.
+  if (module === 'xim') return !/^@im=.+/.test(process.env.XMODIFIERS || '');
+  return !gtkImeModuleAvailable(module);
+}
+
+function relaunchThroughLauncher() {
+  // The wrapper is a few KiB; the Electron binary next to it is hundreds of
+  // MiB. Size is what separates "this is the launcher" from "this is another
+  // copy of me", so a build that was not packaged this way never loops.
+  const launcher = ['/opt/Bruno/bruno', '/usr/bin/bruno'].find((candidate) => {
+    try {
+      const stat = fs.statSync(candidate);
+      return stat.isFile() && stat.size > 0 && stat.size < 1024 * 1024;
+    } catch {
+      return false;
+    }
+  });
+  if (!launcher) return false;
+  if (!imeDaemonRunning()) return false;
+  if (!imeEnvironmentUnusable()) return false;
+
+  try {
+    const child = nodeChildProcess.spawn(launcher, process.argv.slice(1), {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, BRUNO_IME_RELAUNCH: '1' }
+    });
+    child.unref();
+    appendLauncherLog(
+      `app   launched without a usable input method (GTK_IM_MODULE='${process.env.GTK_IM_MODULE || ''}' ` +
+        `XMODIFIERS='${process.env.XMODIFIERS || ''}'), re-exec via ${launcher}`
+    );
+    return true;
+  } catch (error) {
+    appendLauncherLog(`app   re-exec via ${launcher} failed: ${error.message}`);
+    return false;
+  }
+}
+
+if (process.platform === 'linux' && app.isPackaged && process.env.BRUNO_IME_RELAUNCH !== '1') {
+  if (relaunchThroughLauncher()) {
+    // Nothing has been created yet, so there is no state to unwind.
+    process.exit(0);
+  }
+}
+
+if (process.platform === 'linux' && app.isPackaged) {
+  appendLauncherLog(
+    `app   pid=${process.pid} GTK_IM_MODULE='${process.env.GTK_IM_MODULE || ''}' ` +
+      `XMODIFIERS='${process.env.XMODIFIERS || ''}' GDK_BACKEND='${process.env.GDK_BACKEND || ''}' ` +
+      `wrapper=${process.env.BRUNO_IME_RELAUNCH === '1' ? 'yes' : 'no'}`
+  );
 }
 
 const menuTemplate = require('./app/menu-template');

@@ -126,14 +126,40 @@ proc_running() {
 
 # Is this GTK IM module name installed? The immodules cache is what GTK itself
 # consults, so a name that is not in it is a name GTK cannot load.
+#
+# The layouts differ between distros: Debian/UOS put it under an architecture
+# triplet (aarch64-linux-gnu), openSUSE uses /usr/lib64, and some builds keep
+# im-*.so without a cache at all. A probe that only knows one of them reports
+# "not installed" on a machine where the module is very much there, and the
+# launcher then exports nothing -- which is exactly the state that produces no
+# input from the icon but input from a terminal, where the variable happened to
+# be exported by the shell.
 module_installed() {
-  for c in /usr/lib/*/gtk-3.0/3.0.0/immodules.cache /usr/lib/gtk-3.0/3.0.0/immodules.cache; do
-    [ -r "$c" ] || continue
+  case "${1:-}" in ""|none|simple) return 1 ;; esac
+  if [ -n "${GTK_IM_MODULE_FILE:-}" ] && [ -r "$GTK_IM_MODULE_FILE" ]; then
+    grep -q "\\"$1\\"" "$GTK_IM_MODULE_FILE" 2>/dev/null && return 0
+  fi
+  for c in /usr/lib/*/gtk-3.0/3.0.0/immodules.cache \
+           /usr/lib/gtk-3.0/3.0.0/immodules.cache \
+           /usr/lib64/gtk-3.0/3.0.0/immodules.cache \
+           /etc/gtk-3.0/gtk.immodules; do
+    if [ -z "$c" ] || [ ! -r "$c" ]; then continue; fi
     grep -q "\\"$1\\"" "$c" 2>/dev/null && return 0
   done
-  for f in /usr/lib/*/gtk-3.0/3.0.0/immodules/im-"$1".so; do
+  for f in /usr/lib/*/gtk-3.0/3.0.0/immodules/im-"$1".so \
+           /usr/lib/*/gtk-3.0/3.0.0/immodules/libim-"$1".so \
+           /usr/lib/gtk-3.0/3.0.0/immodules/im-"$1".so \
+           /usr/lib64/gtk-3.0/3.0.0/immodules/im-"$1".so \
+           /usr/lib/*/gtk-3.0/immodules/im-"$1".so \
+           /usr/lib/gtk-3.0/immodules/im-"$1".so; do
     [ -e "$f" ] && return 0
   done
+  # Last resort: any triplet or vendor layout the globs above missed.
+  if command -v find >/dev/null 2>&1; then
+    found="$(find /usr/lib /usr/lib64 /usr/local/lib -maxdepth 4 \
+               -name "im-$1.so" -o -maxdepth 4 -name "libim-$1.so" 2>/dev/null | head -n 1)"
+    [ -n "$found" ] && return 0
+  fi
   return 1
 }
 
@@ -150,23 +176,20 @@ detect_daemon() {
   echo ""
 }
 
-# Native module for that daemon, else xim (which front-ends fcitx and ibus
-# alike), else nothing.
-module_for_daemon() {
-  case "${1:-}" in
-    fcitx5) if module_installed fcitx5; then echo fcitx5; return; fi ;;
-    fcitx)  if module_installed fcitx;  then echo fcitx;  return; fi ;;
-    ibus)   if module_installed ibus;   then echo ibus;   return; fi ;;
-  esac
-  if module_installed xim; then echo xim; return; fi
-  echo ""
-}
-
 daemon=""
 ime="${BRUNO_GTK_IM_MODULE:-}"
 if [ -z "$ime" ]; then
   daemon="$(detect_daemon)"
-  if [ -n "$daemon" ]; then ime="$(module_for_daemon "$daemon")"; fi
+  case "$daemon" in
+    # fcitx5's own GTK module speaks the modern protocol and is the right one
+    # when the daemon really is fcitx5.
+    fcitx5) if module_installed fcitx5; then ime=fcitx5; elif module_installed xim; then ime=xim; fi ;;
+    # fcitx4 ships an X11-only GTK module whose caret reporting is what pins the
+    # candidate list to the bottom edge of the window on this hardware; its XIM
+    # front-end both accepts input and positions the popup. Prefer XIM.
+    fcitx)  if module_installed xim; then ime=xim; elif module_installed fcitx; then ime=fcitx; fi ;;
+    ibus)   if module_installed ibus; then ime=ibus; elif module_installed xim; then ime=xim; fi ;;
+  esac
 fi
 # Keep the session's own value only when GTK could actually load it.
 if [ -z "$ime" ]; then
@@ -174,13 +197,31 @@ if [ -z "$ime" ]; then
     fcitx|fcitx5|ibus|xim) if module_installed "$in_gtk"; then ime="$in_gtk"; fi ;;
   esac
 fi
+# Nothing to go on yet. Handing GTK a name is never worse than leaving it
+# unset: an unset GTK_IM_MODULE means GTK's "simple" context, which has no CJK
+# support at all, whereas a module GTK cannot load only logs a warning and ends
+# up in the same place. xim is the one front-end every IME package provides.
+if [ -z "$ime" ]; then
+  if module_installed xim; then ime=xim; fi
+fi
 
 if [ -n "$ime" ]; then
-  case "$daemon" in
-    ibus) ime_name=ibus ;;
-    "") case "$ime" in ibus) ime_name=ibus ;; *) ime_name=fcitx ;; esac ;;
-    *) ime_name=fcitx ;;
-  esac
+  # XMODIFIERS names the XIM server. fcitx4 and fcitx5 both register as
+  # "fcitx", ibus as "ibus", and a wrong name is worse than none: the XIM
+  # client then connects to a server that does not exist and never gets a
+  # composition event.
+  ime_name=""
+  case "$ime" in ibus) ime_name=ibus ;; esac
+  if [ -z "$ime_name" ]; then
+    case "$daemon" in
+      ibus) ime_name=ibus ;;
+      fcitx|fcitx5) ime_name=fcitx ;;
+    esac
+  fi
+  if [ -z "$ime_name" ]; then
+    case "$in_xmod" in @im=?*) ime_name="${in_xmod#@im=}" ;; esac
+  fi
+  if [ -z "$ime_name" ]; then ime_name=fcitx; fi
   ime_name="${BRUNO_IME_NAME:-$ime_name}"
   GTK_IM_MODULE="$ime"
   QT_IM_MODULE="$ime_name"
@@ -225,13 +266,49 @@ for arg in "$@"; do
   esac
 done
 
-say "--- $(date '+%F %T' 2>/dev/null) uid=$(id -u 2>/dev/null)"
+xim_servers() {
+  if command -v xprop >/dev/null 2>&1; then
+    xprop -root XIM_SERVERS 2>/dev/null | sed 's/^[^=]*= *//' 
+  fi
+}
+
+parent_cmd() {
+  if [ -r "/proc/$PPID/cmdline" ]; then
+    tr '\\0' ' ' < "/proc/$PPID/cmdline" 2>/dev/null | cut -c1-140
+  fi
+}
+
+say "--- $(date '+%F %T' 2>/dev/null) uid=$(id -u 2>/dev/null) pid=$$ ppid=$PPID"
+say "origin desktop=${XDG_CURRENT_DESKTOP:-?} parent='$(parent_cmd)'"
 say "session=${XDG_SESSION_TYPE:-?} wayland=${WAYLAND_DISPLAY:-none} display=${DISPLAY:-none}"
 say "in    GTK_IM_MODULE='$in_gtk' QT_IM_MODULE='$in_qt' XMODIFIERS='$in_xmod'"
 say "probe fcitx5=$(proc_running fcitx5 && echo run || echo -) fcitx=$(proc_running fcitx && echo run || echo -) ibus=$(proc_running ibus-daemon && echo run || echo -)"
 say "daemon='${daemon:-none}' chosen GTK_IM_MODULE='${ime:-<inherit>}' XMODIFIERS='${XMODIFIERS:-}'"
 say "modules fcitx5=$(module_installed fcitx5 && echo yes || echo -) fcitx=$(module_installed fcitx && echo yes || echo -) ibus=$(module_installed ibus && echo yes || echo -) xim=$(module_installed xim && echo yes || echo -)"
+say "xim   servers='$(xim_servers)'"
 say "gpu   disable-gpu=$([ "$add_gpu_off" = 1 ] && echo on || echo off) (BRUNO_DISABLE_GPU=${BRUNO_DISABLE_GPU:-default}) ozone='${ozone:-native}' GDK_BACKEND='${GDK_BACKEND:-auto}'"
+
+# "bruno --ime-info" dumps the decision above plus the tail of the log, so a
+# machine where input silently does nothing can be diagnosed with one command
+# instead of a round of guesses.
+for arg in "$@"; do
+  case "$arg" in
+    --ime-info|--ime-report|--diagnose)
+      echo "bruno input-method report  $(date '+%F %T' 2>/dev/null)"
+      echo "  session    XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-?} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-none} DISPLAY=${DISPLAY:-none}"
+      echo "  desktop    ${XDG_CURRENT_DESKTOP:-?}   parent='$(parent_cmd)'"
+      echo "  inherited  GTK_IM_MODULE='$in_gtk' QT_IM_MODULE='$in_qt' XMODIFIERS='$in_xmod'"
+      echo "  running    fcitx5=$(proc_running fcitx5 && echo yes || echo no) fcitx=$(proc_running fcitx && echo yes || echo no) ibus=$(proc_running ibus-daemon && echo yes || echo no)"
+      echo "  modules    fcitx5=$(module_installed fcitx5 && echo yes || echo no) fcitx=$(module_installed fcitx && echo yes || echo no) ibus=$(module_installed ibus && echo yes || echo no) xim=$(module_installed xim && echo yes || echo no)"
+      echo "  xim        servers='$(xim_servers)'"
+      echo "  chosen     GTK_IM_MODULE='${ime:-<none>}' XMODIFIERS='${XMODIFIERS:-<none>}' GDK_BACKEND='${GDK_BACKEND:-auto}' ozone='${ozone:-native}'"
+      echo "  log        $log_file"
+      echo "  --- last lines ---"
+      tail -n 20 "$log_file" 2>/dev/null | sed 's/^/  /'
+      exit 0
+      ;;
+  esac
+done
 
 if [ -n "$ozone" ]; then
   set -- --ozone-platform="$ozone" "$@"
@@ -239,6 +316,12 @@ fi
 if [ "$add_gpu_off" = "1" ]; then
   set -- --disable-gpu "$@"
 fi
+
+# Tells the app it is already running behind the wrapper, so its own
+# input-method repair (packages/bruno-electron/src/index.js) does not re-exec a
+# second time.
+BRUNO_IME_RELAUNCH=1
+export BRUNO_IME_RELAUNCH
 
 say "exec  /@INSTALL_DIR@/@EXEC_BIN@ $*"
 exec /@INSTALL_DIR@/@EXEC_BIN@ "$@"
