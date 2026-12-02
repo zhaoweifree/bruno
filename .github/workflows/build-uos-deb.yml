@@ -41,6 +41,9 @@ on:
       # 主进程里针对 Linux 的启动开关（如 --enable-wayland-ime）也属于
       # 打包产物的行为，改了就要重出包。
       - 'packages/bruno-electron/src/**'
+      # 渲染层里针对 Linux 的修正（如 IME 光标矩形上报）同样属于打包产物
+      # 的行为，改了也要重出包。
+      - 'packages/bruno-app/src/**'
 
 permissions:
   contents: write

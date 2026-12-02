@@ -71,3 +71,6 @@ require('utils/codemirror/brunoVarInfo');
 require('utils/codemirror/javascript-lint');
 require('utils/codemirror/autocomplete');
 require('utils/codemirror/codeMirrorInfoFontSize');
+// Linux only: keeps the hidden input visible to Chromium so IME candidate
+// windows follow the caret instead of sticking to the window edge.
+require('utils/codemirror/imeCaret');
