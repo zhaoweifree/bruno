@@ -83,7 +83,7 @@ packages/bruno-converters/dist
 
 # UOS/arm64 packaging artifacts
 /dist/
-/.uospkg/
+/.uospkg*/
 /.npm-cache/
 /.npm-cache2/
 /node_modules.incomplete/
