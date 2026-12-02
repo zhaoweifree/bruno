@@ -103,7 +103,19 @@ fi
 say() { printf '%s\\n' "$*" >> "$log_file" 2>/dev/null; }
 
 user_conf="${XDG_CONFIG_HOME:-$HOME/.config}/bruno/launcher.env"
-[ -r "$user_conf" ] && . "$user_conf"
+conf_lines=""
+conf_desc="<none>"
+if [ -r "$user_conf" ]; then
+  # Record what the file overrides before sourcing it. A stale line here -- most
+  # often BRUNO_OZONE_PLATFORM=wayland left over from a Wayland experiment --
+  # silently defeats every other decision below and looks exactly like "the
+  # fix does not work", while a command line typed in a terminal still works
+  # because an explicit --ozone-platform wins. Printing it turns that into
+  # something visible.
+  conf_lines="$(grep -E '^[[:space:]]*(export[[:space:]]+)?(BRUNO_[A-Z_]+|GTK_IM_MODULE|QT_IM_MODULE|XMODIFIERS|GDK_BACKEND)=' "$user_conf" 2>/dev/null | tr '\\n' ';' | sed 's/;$//' | cut -c1-240)"
+  conf_desc="${user_conf}: ${conf_lines:-<no overrides>}"
+  . "$user_conf"
+fi
 
 in_gtk="${GTK_IM_MODULE:-}"
 in_qt="${QT_IM_MODULE:-}"
@@ -289,6 +301,7 @@ parent_cmd() {
 say "--- $(date '+%F %T' 2>/dev/null) uid=$(id -u 2>/dev/null) pid=$$ ppid=$PPID"
 say "origin desktop=${XDG_CURRENT_DESKTOP:-?} parent='$(parent_cmd)'"
 say "session=${XDG_SESSION_TYPE:-?} wayland=${WAYLAND_DISPLAY:-none} display=${DISPLAY:-none}"
+say "conf  $conf_desc"
 say "in    GTK_IM_MODULE='$in_gtk' QT_IM_MODULE='$in_qt' XMODIFIERS='$in_xmod'"
 say "probe fcitx5=$(proc_running fcitx5 && echo run || echo -) fcitx=$(proc_running fcitx && echo run || echo -) ibus=$(proc_running ibus-daemon && echo run || echo -)"
 if proc_running fcitx && proc_running fcitx5; then
@@ -299,6 +312,22 @@ say "daemon='${daemon:-none}' chosen GTK_IM_MODULE='${ime:-<inherit>}' XMODIFIER
 say "modules fcitx5=$(module_installed fcitx5 && echo yes || echo -) fcitx=$(module_installed fcitx && echo yes || echo -) ibus=$(module_installed ibus && echo yes || echo -) xim=$(module_installed xim && echo yes || echo -)"
 say "xim   servers='$(xim_servers)'"
 say "gpu   disable-gpu=$([ "$add_gpu_off" = 1 ] && echo on || echo off) (BRUNO_DISABLE_GPU=${BRUNO_DISABLE_GPU:-default}) ozone='${ozone:-native}' GDK_BACKEND='${GDK_BACKEND:-auto}'"
+if [ -n "$ozone" ] && [ "$ozone" != "x11" ]; then
+  say "warn  --ozone-platform=$ozone means native Wayland: input needs zwp_text_input_v3,"
+  say "warn  which this compositor does not implement. Unset BRUNO_OZONE_PLATFORM in"
+  say "warn  $user_conf if typing does nothing."
+fi
+
+# One sentence that says whether this launch can possibly work. It is the first
+# thing to read in a "still no Chinese" report, and it names the fix.
+verdict="OK"
+if [ -n "$ozone" ] && [ "$ozone" != "x11" ]; then
+  verdict="PROBLEM: 应用跑在原生 Wayland（ozone=$ozone），本机合成器没有实现 zwp_text_input_v3，输入法必然收不到焦点。删掉 $user_conf 里的 BRUNO_OZONE_PLATFORM 一行，再重启应用。"
+elif [ -z "$ime" ]; then
+  verdict="PROBLEM: 没有任何可加载的 GTK 输入法模块，GTK 会退回无中文能力的 simple 上下文。"
+elif [ -n "$in_gtk" ] && [ "$in_gtk" != "$ime" ]; then
+  verdict="OK: 会话里的 GTK_IM_MODULE=$in_gtk 已被改写为 $ime"
+fi
 
 # "bruno --ime-info" dumps the decision above plus the tail of the log, so a
 # machine where input silently does nothing can be diagnosed with one command
@@ -314,6 +343,8 @@ for arg in "$@"; do
       echo "  modules    fcitx5=$(module_installed fcitx5 && echo yes || echo no) fcitx=$(module_installed fcitx && echo yes || echo no) ibus=$(module_installed ibus && echo yes || echo no) xim=$(module_installed xim && echo yes || echo no)"
       echo "  xim        servers='$(xim_servers)'"
       echo "  chosen     GTK_IM_MODULE='${ime:-<none>}' XMODIFIERS='${XMODIFIERS:-<none>}' GDK_BACKEND='${GDK_BACKEND:-auto}' ozone='${ozone:-native}'"
+      echo "  overrides  $conf_desc"
+      echo "  verdict    $verdict"
       echo "  log        $log_file"
       echo "  --- last lines ---"
       tail -n 20 "$log_file" 2>/dev/null | sed 's/^/  /'
