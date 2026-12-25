@@ -73,6 +73,11 @@ jobs:
       - name: Merge upstream ${{ env.UPSTREAM_BRANCH }}
         id: merge
         shell: bash
+        env:
+          # GITHUB_TOKEN 属于 GitHub App，push 含 .github/workflows/** 的提交时
+          # 会被拒绝（无 workflows 权限），所以推合并结果必须用带 workflow
+          # scope 的 PAT secret。
+          PUSH_TOKEN: ${{ secrets.SYNC_PUSH_TOKEN }}
         run: |
           set -euo pipefail
           git config user.name  "uos-deb-bot"
@@ -97,7 +102,8 @@ jobs:
           # 冲突就让本 job 失败：宁可报错等人处理，也不要build出一个
           # 半合并状态的包。
           git merge --no-edit "upstream/${UPSTREAM_BRANCH}"
-          git push origin "HEAD:${{ github.event.repository.default_branch }}"
+          git push "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "HEAD:${{ github.event.repository.default_branch }}"
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
   build:
