@@ -81,7 +81,9 @@ rm -rf "$APP_DIR"
   --config electron-builder-config.js -c.npmRebuild=false)
 
 echo "==> [8/8] glibc 基线自检 + 组装 deb"
-"$PYTHON" scripts/check-glibc-baseline.py "$APP_DIR" --max "$GLIBC_CEILING" \
+# 只校验 aarch64 ELF：上游 universal 包里附带 riscv64/x86-64 等其他架构的
+# 二进制，它们无法在 UOS 1070 (arm64) 上运行，其 GLIBC 引用与兼容性无关。
+"$PYTHON" scripts/check-glibc-baseline.py "$APP_DIR" --arch aarch64 --max "$GLIBC_CEILING" \
   || { echo "!! 产物超出 glibc ${GLIBC_CEILING}，已中止"; exit 1; }
 
 "$PYTHON" scripts/make-deb.py --app-dir "$APP_DIR" --version "$VERSION" \

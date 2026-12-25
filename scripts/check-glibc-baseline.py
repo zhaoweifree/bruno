@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Scan ELF binaries for the highest GLIBC symbol version they require.
 
-UOS 1070 / Kylin V10 ship glibc 2.28, so any binary importing GLIBC_2.3x will
-fail at load time with "version `GLIBC_2.34' not found". This script reads the
-.gnu.version_r section directly, so it works on any host (no binutils needed)
-and on cross-arch binaries.
+UOS 1070 / Kylin V10 (aarch64) ship glibc 2.28, so any aarch64 binary importing
+GLIBC_2.3x will fail at load time with "version `GLIBC_2.34' not found". This
+script reads the .gnu.version_r section directly, so it works on any host (no
+binutils needed) and on cross-arch binaries.
+
+Universal npm packages (e.g. @vscode/ripgrep-universal) bundle ELF binaries for
+many architectures; foreign-arch binaries cannot execute on aarch64, so their
+GLIBC imports are irrelevant to the baseline. By default only aarch64 ELFs are
+checked; use --arch all to scan every architecture.
 
 Usage:
-  python scripts/check-glibc-baseline.py <dir-or-file> [--max 2.28]
+  python scripts/check-glibc-baseline.py <dir-or-file> [--max 2.28] [--arch aarch64]
 Exit code 0 = all binaries within baseline, 1 = at least one violation.
 """
 
@@ -18,11 +23,12 @@ import sys
 
 SHT_GNU_VERNEED = 0x6FFFFFFE
 SHT_STRTAB = 3
-EM_NAMES = {183: "aarch64", 62: "x86-64"}
+EM_NAMES = {183: "aarch64", 62: "x86-64", 243: "riscv64", 40: "arm", 3: "x86"}
+ARCH_CODES = {"aarch64": 183, "x86-64": 62, "riscv64": 243, "arm": 40, "x86": 3}
 
 
 def parse_verneed(path):
-    """Return (arch, sorted set of GLIBC versions) or None if not ELF."""
+    """Return (arch, e_machine, sorted set of GLIBC versions) or None if not ELF."""
     with open(path, "rb") as fh:
         data = fh.read()
 
@@ -34,8 +40,9 @@ def parse_verneed(path):
     e_machine, = struct.unpack_from("<H", data, 18)
     e_shoff, = struct.unpack_from("<Q", data, 40)
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    arch = EM_NAMES.get(e_machine, hex(e_machine))
     if e_shoff == 0 or e_shnum == 0:
-        return (EM_NAMES.get(e_machine, hex(e_machine)), [])
+        return (arch, e_machine, [])
 
     sections = []
     for i in range(e_shnum):
@@ -84,7 +91,7 @@ def parse_verneed(path):
                 break
             cur += vn_next
 
-    return (EM_NAMES.get(e_machine, hex(e_machine)), sorted(versions))
+    return (arch, e_machine, sorted(versions))
 
 
 def vkey(v):
@@ -116,11 +123,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("target")
     ap.add_argument("--max", default="2.28", help="maximum allowed GLIBC version")
+    ap.add_argument("--arch", default="aarch64", help="ELF architecture to check (aarch64/x86-64/riscv64/arm/x86/all)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
+    target_machine = ARCH_CODES.get(args.arch)
+    if args.arch != "all" and target_machine is None:
+        ap.error(f"unknown --arch: {args.arch}")
+
     ceiling = vkey(args.max)
     checked = 0
+    skipped_other_arch = 0
     bad = []
     worst = ("0.0", "")
 
@@ -128,7 +141,12 @@ def main():
         parsed = parse_verneed(path)
         if parsed is None:
             continue
-        arch, versions = parsed
+        arch, e_machine, versions = parsed
+        if target_machine is not None and e_machine != target_machine:
+            skipped_other_arch += 1
+            if args.verbose:
+                print(f"  {arch:<8} (ignored, arch != {args.arch})  {os.path.relpath(path, os.path.dirname(args.target) or '.')}")
+            continue
         checked += 1
         if not versions:
             if args.verbose:
@@ -143,7 +161,9 @@ def main():
         if vkey(top) > ceiling:
             bad.append((top, rel, arch))
 
-    print(f"\nchecked {checked} ELF binaries, baseline ceiling GLIBC_{args.max}")
+    print(f"\nchecked {checked} {args.arch} ELF binaries, baseline ceiling GLIBC_{args.max}")
+    if skipped_other_arch:
+        print(f"ignored {skipped_other_arch} ELF binary(ies) of other architectures")
     print(f"highest import: GLIBC_{worst[0]}  ({worst[1]})")
 
     if bad:
