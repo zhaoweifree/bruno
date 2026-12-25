@@ -8,6 +8,7 @@ import { buildOpenApiSyncLocators } from './openapi-sync';
 import { buildFileModeLocators } from './shared-ui/file-mode';
 import { buildPreferencesLocators } from './app-shell/preferences';
 import { buildAiPreferencesLocators } from './app-shell/ai-preferences';
+import { buildAiChatLocators } from './app-shell/ai-chat';
 import { buildCodeEditorSearchLocators } from './shared-ui/code-editor-search';
 import { buildCodeEditorHintLocators } from './shared-ui/code-editor-hints';
 import { buildRequestSettingsLocators } from './request/settings';
@@ -31,7 +32,6 @@ import { buildDevToolsLocators } from './app-shell/devtools';
 import { buildVariablesSidebarLocators } from './variable/variables-sidebar';
 import { buildWorkspaceOverviewLocators } from './workspace/workspace-overview';
 import { buildStartPageLocators } from './workspace/start-page';
-import { buildDeleteWorkspaceModalLocators } from './workspace/delete-workspace-modal';
 import { buildManageWorkspaceLocators } from './workspace/manage-workspace';
 import { buildCreateWorkspaceModalLocators } from './workspace/create-workspace-modal';
 import { buildTitleBarLocators } from './app-shell/title-bar';
@@ -50,9 +50,7 @@ import { buildPaneTabsLocators } from './shared-ui/pane-tabs';
 import { buildTableLocator } from './shared-ui/table';
 import { buildAssertionsTableLocator } from './request/assertions';
 import { buildGrpcLocators } from './request/grpc';
-import { buildOpenCollectionPickerLocators } from './collection/open-collection-picker';
 import { buildDataTypeSelectorLocators } from './shared-ui/data-type-selector';
-import { buildCollectionsPlusMenuLocators } from './collection/manage';
 import { buildImportCollectionLocators } from './collection/import';
 import { buildExportCollectionLocators } from './collection/export';
 import { buildCollectionPresetsLocators } from './collection/settings';
@@ -65,6 +63,11 @@ import { buildRunnerResultsLocators } from './runner';
 import { buildVarsPanelLocators } from './request/vars';
 
 export const buildCommonLocators = (page: Page) => ({
+  // Open tooltips only: a closing one stays in the DOM at opacity 0, which Playwright counts as visible.
+  tooltip: (text?: string) => {
+    const open = page.getByRole('tooltip').and(page.locator('.react-tooltip__show'));
+    return text ? open.filter({ hasText: text }) : open;
+  },
   titleBar: buildTitleBarLocators(page),
   collectionHeader: buildCollectionHeaderLocators(page),
   collectionApp: buildCollectionAppLocators(page),
@@ -82,6 +85,7 @@ export const buildCommonLocators = (page: Page) => ({
   },
   preferences: buildPreferencesLocators(page),
   ai: buildAiPreferencesLocators(page),
+  aiChat: buildAiChatLocators(page),
   requestSettings: buildRequestSettingsLocators(page),
   unresolvedVariablesInfo: buildUnresolvedVariablesInfoLocators(page),
   websocket: buildWebsocketCommonLocators(page),
@@ -99,7 +103,6 @@ export const buildCommonLocators = (page: Page) => ({
   workspaceOverview: buildWorkspaceOverviewLocators(page),
   startPage: buildStartPageLocators(page),
   appCrashScreen: () => page.getByText('Oops! Something went wrong'),
-  deleteWorkspaceModal: buildDeleteWorkspaceModalLocators(page),
   manageWorkspace: buildManageWorkspaceLocators(page),
   createWorkspaceModal: buildCreateWorkspaceModalLocators(page),
   cloneGitRepository: buildCloneGitRepositoryLocators(page),
@@ -116,7 +119,6 @@ export const buildCommonLocators = (page: Page) => ({
   aiAssist: buildAiAssistLocators(page),
   folder: buildFolderLocators(page),
   modal: buildModalLocators(page),
-  openCollectionPicker: buildOpenCollectionPickerLocators(page),
   codeMirror: buildCodeMirrorLocators(page),
   dataTypeSelector: buildDataTypeSelectorLocators(page),
   filePicker: buildFilePickerLocators(page),
@@ -130,7 +132,6 @@ export const buildCommonLocators = (page: Page) => ({
   runnerResults: buildRunnerResultsLocators(page),
   response: buildResponseLocators(page),
   timeline: buildTimelineLocators(page),
-  plusMenu: buildCollectionsPlusMenuLocators(page),
   import: buildImportCollectionLocators(page),
   export: buildExportCollectionLocators(page),
   /**
