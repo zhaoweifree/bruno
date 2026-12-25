@@ -90,7 +90,9 @@ jobs:
           fi
 
           echo "上游有新提交，合并中"
-          git log --oneline "HEAD..upstream/${UPSTREAM_BRANCH}" | head -20
+          # 用 -n 20 而不是 | head -20：后者在 pipefail 下会让 git log 收到
+          # SIGPIPE（exit 141），上游新提交超过 20 个时同步 job 必然失败。
+          git log --oneline -n 20 "HEAD..upstream/${UPSTREAM_BRANCH}"
 
           # 冲突就让本 job 失败：宁可报错等人处理，也不要build出一个
           # 半合并状态的包。
